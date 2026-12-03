@@ -15,12 +15,14 @@
 #include <expected>
 #include <functional>
 #include <list>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -36,7 +38,8 @@
 #ifdef MG_ENTERPRISE
 namespace memgraph::coordination {
 struct InstanceStatus;
-}
+struct RaftStatus;
+}  // namespace memgraph::coordination
 #endif
 
 namespace memgraph::metrics {
@@ -57,6 +60,9 @@ struct StorageSnapshot {
   int64_t db_storage_memory_tracked;
   int64_t db_embedding_memory_tracked;
   int64_t db_query_memory_tracked;
+  // Time the running snapshot or GC run has taken so far; 0 when none is running.
+  double snapshot_running_seconds;
+  double gc_running_seconds;
 };
 
 struct string_hash {
@@ -78,8 +84,21 @@ struct DurabilityThroughput {
 /// if there is no such database.
 using StorageSnapshotResolver = std::function<std::optional<StorageSnapshot>(utils::UUID const &uuid)>;
 
+struct WorkerPoolStats {
+  uint64_t workers;
+  uint64_t busy;
+  uint64_t queued;
+};
+
+using WorkerPoolResolver = std::function<WorkerPoolStats()>;
+
+/// Age in seconds of the oldest open transaction per database, keyed by database uuid.
+using TransactionAgeResolver = std::function<std::map<utils::UUID, double>()>;
+
 #ifdef MG_ENTERPRISE
 using InstanceStatusResolver = std::function<std::vector<coordination::InstanceStatus>()>;
+/// Retrieves this coordinator's `RaftStatus`, or `std::nullopt` on a data instance.
+using RaftStatusResolver = std::function<std::optional<coordination::RaftStatus>()>;
 #endif
 
 struct GlobalMetricHandles {
@@ -108,6 +127,10 @@ struct GlobalMetricHandles {
 
   // Transaction (global) — incremented when no per-db context is available
   prometheus::Counter *transient_errors;
+  // Indexed by AbortedQueryReason.
+  std::array<CounterHandle, kAbortedQueryReasons.size()> aborted_queries;
+  // Indexed by QueryOutcome.
+  std::array<HistogramHandle, kQueryOutcomes.size()> query_duration_seconds;
   prometheus::Counter *failed_query;
   prometheus::Counter *failed_prepare;
   prometheus::Counter *failed_pull;
@@ -243,8 +266,12 @@ class PrometheusMetrics {
   void RemoveReplicationThroughput(std::string_view instance_name);
 
   void SetStorageSnapshotResolver(StorageSnapshotResolver resolver);
+  /// Exports the worker pool gauges; without a resolver they are absent.
+  void SetWorkerPoolResolver(WorkerPoolResolver resolver);
+  void SetTransactionAgeResolver(TransactionAgeResolver resolver);
 #ifdef MG_ENTERPRISE
   void SetInstanceStatusResolver(InstanceStatusResolver resolver);
+  void SetRaftStatusResolver(RaftStatusResolver resolver);
 #endif
 
   // Returns metrics for the current database for SHOW METRICS INFO.
@@ -252,6 +279,9 @@ class PrometheusMetrics {
 
   // Returns truly global metrics: session gauges, HA counters/histograms, and peak memory.
   std::vector<MetricInfo> GetGlobalMetricsInfo() const;
+
+  // Returns the process start time and worker pool gauges for SHOW METRICS INFO only, never the JSON endpoint.
+  std::vector<MetricInfo> GetProcessMetricsInfo() const;
 
   // Returns metrics for the legacy JSON endpoint. For backwards compatibility,
   // storage fields (vertex/edge count, disk/memory usage) reflect the default
@@ -312,15 +342,27 @@ class PrometheusMetrics {
 
   std::unordered_map<std::string, int64_t> legacy_json_prev_ha_counter_values_;
   StorageSnapshotResolver storage_snapshot_resolver_;
+  WorkerPoolResolver worker_pool_resolver_;
+  TransactionAgeResolver transaction_age_resolver_;
+  prometheus::Gauge *workers_{nullptr};
+  prometheus::Gauge *workers_busy_{nullptr};
+  prometheus::Gauge *worker_queue_length_{nullptr};
+  prometheus::Gauge *process_start_time_{nullptr};
   std::optional<utils::UUID> default_db_uuid_;
 #ifdef MG_ENTERPRISE
   InstanceStatusResolver instance_status_resolver_;
+  RaftStatusResolver raft_status_resolver_;
 #endif
 
   // Per-database metric families — storage
   prometheus::Family<prometheus::Gauge> &vertex_count_family_;
   prometheus::Family<prometheus::Gauge> &edge_count_family_;
   prometheus::Family<prometheus::Gauge> &disk_usage_family_;
+  prometheus::Family<prometheus::Gauge> &snapshot_running_seconds_family_;
+  prometheus::Family<prometheus::Gauge> &gc_running_seconds_family_;
+  prometheus::Family<prometheus::Gauge> &longest_transaction_seconds_family_;
+  prometheus::Family<prometheus::Gauge> &last_snapshot_timestamp_seconds_family_;
+  prometheus::Family<prometheus::Counter> &snapshot_failures_family_;
   prometheus::Family<prometheus::Gauge> &db_memory_tracked_family_;
   prometheus::Family<prometheus::Gauge> &db_peak_memory_tracked_family_;
   prometheus::Family<prometheus::Gauge> &db_storage_memory_tracked_family_;
@@ -375,6 +417,7 @@ class PrometheusMetrics {
   prometheus::Family<prometheus::Counter> &merge_operator_family_;
   prometheus::Family<prometheus::Counter> &optional_operator_family_;
   prometheus::Family<prometheus::Counter> &unwind_operator_family_;
+  prometheus::Family<prometheus::Counter> &cardinality_scale_operator_family_;
   prometheus::Family<prometheus::Counter> &distinct_operator_family_;
   prometheus::Family<prometheus::Counter> &union_operator_family_;
   prometheus::Family<prometheus::Counter> &cartesian_operator_family_;
@@ -431,6 +474,8 @@ class PrometheusMetrics {
   prometheus::Family<prometheus::Counter> &successful_query_family_;
   prometheus::Family<prometheus::Counter> &write_write_conflicts_family_;
   prometheus::Family<prometheus::Counter> &transient_errors_family_;
+  prometheus::Family<prometheus::Counter> &aborted_queries_family_;
+  prometheus::Family<prometheus::Counter> &replication_failures_family_;
   prometheus::Family<prometheus::Gauge> &unreleased_delta_objects_family_;
 
   // Per-database metric families — TTL
@@ -451,6 +496,10 @@ class PrometheusMetrics {
   prometheus::Family<prometheus::Counter> &database_suspends_family_;
   prometheus::Family<prometheus::Counter> &database_resumes_family_;
   prometheus::Family<prometheus::Gauge> &cold_databases_family_;
+  prometheus::Family<prometheus::Gauge> &workers_family_;
+  prometheus::Family<prometheus::Gauge> &workers_busy_family_;
+  prometheus::Family<prometheus::Gauge> &worker_queue_length_family_;
+  prometheus::Family<prometheus::Gauge> &process_start_time_family_;
   prometheus::Family<prometheus::Histogram> &database_suspend_latency_family_;
   prometheus::Family<prometheus::Histogram> &database_resume_latency_family_;
 
@@ -489,6 +538,7 @@ class PrometheusMetrics {
 
   // Per-database metric families — histograms
   prometheus::Family<prometheus::Histogram> &query_execution_latency_family_;
+  prometheus::Family<prometheus::Histogram> &query_duration_family_;
   prometheus::Family<prometheus::Histogram> &snapshot_creation_latency_family_;
   prometheus::Family<prometheus::Histogram> &snapshot_recovery_latency_family_;
 
@@ -526,6 +576,14 @@ class PrometheusMetrics {
   prometheus::Family<prometheus::Histogram> &snapshot_throughput_family_;
   prometheus::Family<prometheus::Histogram> &wal_throughput_family_;
 
+  // Global metric families — build, memory limit and licence expiry
+  prometheus::Family<prometheus::Gauge> &build_info_family_;
+  prometheus::Family<prometheus::Gauge> &memory_limit_family_;
+  prometheus::Family<prometheus::Gauge> &memory_tracked_family_;
+  prometheus::Family<prometheus::Gauge> &license_expiry_family_;
+  prometheus::Gauge &memory_limit_bytes_;
+  prometheus::Gauge &memory_tracked_bytes_;
+
   DurabilityThroughput snapshot_throughput_;
   DurabilityThroughput wal_throughput_;
 
@@ -535,6 +593,17 @@ class PrometheusMetrics {
   prometheus::Family<prometheus::Gauge> &instance_is_leader_family_;
   prometheus::Family<prometheus::Gauge> &instance_is_main_family_;
   prometheus::Family<prometheus::Gauge> &instance_last_response_seconds_family_;
+
+  // Global metric families — this coordinator's Raft progress
+  prometheus::Family<prometheus::Gauge> &raft_term_family_;
+  prometheus::Family<prometheus::Gauge> &raft_has_leader_family_;
+  prometheus::Family<prometheus::Gauge> &raft_follower_lag_entries_family_;
+
+  struct {
+    std::mutex mutex;
+    // Lag gauge of each follower, while this coordinator is the leader.
+    std::unordered_map<std::string, prometheus::Gauge *> gauges;
+  } raft_followers_;
 
   struct {
     std::mutex mutex;

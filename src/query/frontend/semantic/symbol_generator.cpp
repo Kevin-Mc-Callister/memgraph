@@ -74,7 +74,7 @@ void SymbolGenerator::RecordSubqueryReference(const Symbol &symbol) {
   }
 }
 
-auto SymbolGenerator::CreateAnonymousSymbol(Symbol::Type /*type*/) { return symbol_table_->CreateAnonymousSymbol(); }
+auto SymbolGenerator::CreateAnonymousSymbol() { return symbol_table_->CreateAnonymousSymbol(); }
 
 // TODO: When is fetching from previous scopes ok?
 auto SymbolGenerator::GetOrCreateSymbol(const std::string &name, bool user_declared, Symbol::Type type) {
@@ -95,8 +95,6 @@ void SymbolGenerator::VisitReturnBody(ReturnBody &body, Where *where) {
   // in expressions push/pop scopes, which can cause vector reallocation and
   // invalidate references. Indices remain valid across reallocation.
   auto const scope_idx = scopes_.size() - 1;
-
-  SetEvaluationModeOnPropertyLookups(body);
 
   std::vector<Symbol> user_symbols;
   if (body.all_identifiers) {
@@ -598,7 +596,11 @@ SymbolGenerator::ReturnType SymbolGenerator::Visit(Identifier &ident) {
   if ((scope.in_subquery_body || is_in_pattern_comprehension_filter) && (scope.visiting_edge || scope.in_node_atom)) {
     if (!name_in_scope) {
       ident.user_declared_ = false;
-      auto const type = scope.in_node_atom ? Symbol::Type::VERTEX : Symbol::Type::EDGE;
+      // A relationship matched over a variable length binds the list it matched, here as anywhere.
+      auto const type = [&scope] {
+        if (scope.in_node_atom) return Symbol::Type::VERTEX;
+        return scope.visiting_edge->IsVariable() ? Symbol::Type::EDGE_LIST : Symbol::Type::EDGE;
+      }();
       // Shadowed: GetOrCreateSymbol would find the outer symbol, so declare here.
       symbol = shadows_outer_name ? CreateSymbol(ident.name_, ident.user_declared_, type)
                                   : GetOrCreateSymbol(ident.name_, ident.user_declared_, type);
@@ -685,11 +687,6 @@ SymbolGenerator::ReturnType SymbolGenerator::Visit(Identifier &ident) {
 
   RecordSubqueryReference(symbol);
   ident.MapTo(symbol);
-  return true;
-}
-
-bool SymbolGenerator::PreVisit(MapLiteral &map_literal) {
-  SetEvaluationModeOnPropertyLookups(map_literal);
   return true;
 }
 
@@ -1242,34 +1239,6 @@ bool SymbolGenerator::ConsumePredefinedIdentifier(const std::string &name) {
   identifier->MapTo(CreateSymbol(identifier->name_, identifier->user_declared_));
   predefined_identifiers_.erase(it);
   return true;
-}
-
-void PropertyLookupEvaluationModeVisitor::Visit(PropertyLookup &property_lookup) {
-  if (property_lookup.expression_->GetTypeInfo() != Identifier::kType) {
-    return;
-  }
-
-  auto identifier_symbol = static_cast<Identifier *>(property_lookup.expression_)->name_;
-
-  switch (phase_) {
-    case Phase::GATHER: {
-      if (!property_lookup_counts_by_symbol.contains(identifier_symbol)) {
-        property_lookup_counts_by_symbol[identifier_symbol] = 0;
-      }
-
-      property_lookup_counts_by_symbol[identifier_symbol]++;
-
-      return;
-    }
-    case Phase::ASSIGN: {
-      if (property_lookup_counts_by_symbol.contains(identifier_symbol) &&
-          property_lookup_counts_by_symbol[identifier_symbol] > 1) {
-        property_lookup.evaluation_mode_ = PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES;
-      }
-
-      return;
-    }
-  }
 }
 
 void PropertyLookupBaseIdentifierVisitor::Visit(PropertyLookup &property_lookup) {

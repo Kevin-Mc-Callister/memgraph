@@ -16,20 +16,32 @@
 #include <fmt/format.h>
 #include <prometheus/client_metric.h>
 #include <prometheus/detail/builder.h>
+#include <prometheus/metric_family.h>
 #include <array>
+#include <chrono>
+#include <cmath>
+#include <map>
+#include <string>
 
+#include <limits>
+#include <optional>
 #include <ranges>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "dbms/constants.hpp"
 #include "flags/coord_flag_env_handler.hpp"
 #include "flags/general.hpp"
+#include "license/license.hpp"
+#include "utils/build_info.hpp"
 #include "utils/logging.hpp"
+#include "utils/memory_tracker.hpp"
 #include "utils/stat.hpp"
 #ifdef MG_ENTERPRISE
 #include "coordination/include/coordination/instance_status.hpp"
+#include "coordination/include/coordination/raft_status.hpp"
 #endif
 
 namespace r = std::ranges;
@@ -75,11 +87,51 @@ bool IsLegacyCoordinatorDeltaMetric(std::string_view name) {
   return r::find(kLegacyCoordinatorDeltaMetrics, name) != kLegacyCoordinatorDeltaMetrics.end();
 }
 
-// 15 buckets covering 10µs to 60s
-prometheus::Histogram::BucketBoundaries const kLatencyBuckets{
-    0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0};
+// 20 buckets covering 10µs to 1h
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization)
+prometheus::Histogram::BucketBoundaries const kLatencyBuckets{0.00001, 0.00005, 0.0001, 0.0005, 0.001,  0.005, 0.01,
+                                                              0.05,    0.1,     0.5,    1.0,    5.0,    10.0,  30.0,
+                                                              60.0,    120.0,   300.0,  600.0,  1800.0, 3600.0};
 
 inline prometheus::Histogram::BucketBoundaries const kThroughputBuckets{1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9};
+
+template <std::size_t N>
+auto AddLabelledCounters(prometheus::Family<prometheus::Counter> &family, prometheus::Labels labels,
+                         std::string const &label_name, std::array<CounterLabelValue, N> const &values)
+    -> std::array<CounterHandle, N> {
+  std::array<CounterHandle, N> counters;
+  for (auto const &[counter, value] : rv::zip(counters, values)) {
+    labels.insert_or_assign(label_name, std::string{value.label});
+    counter.counter = &family.Add(labels);
+  }
+  return counters;
+}
+
+auto ReplicationFailureSeries(prometheus::Labels series, std::string_view const replica,
+                              ReplicationFailureOutcome const outcome, ReplicationFailureReason const reason)
+    -> prometheus::Labels {
+  series.emplace("mg_instance", replica);
+  series.emplace("outcome", kReplicationFailureOutcomes[std::to_underlying(outcome)].label);
+  series.emplace("reason", kReplicationFailureReasons[std::to_underlying(reason)]);
+  return series;
+}
+
+void RemoveSeries(prometheus::Family<prometheus::Counter> &family,
+                  ReplicationFailureCounters::ReplicaSeries const &series) {
+  for (auto const &by_reason : series) {
+    for (auto *const counter : by_reason) family.Remove(counter);
+  }
+}
+
+auto AddQueryDurations(prometheus::Family<prometheus::Histogram> &family, prometheus::Labels labels)
+    -> std::array<HistogramHandle, kQueryOutcomes.size()> {
+  std::array<HistogramHandle, kQueryOutcomes.size()> histograms;
+  for (auto const &[histogram, outcome] : rv::zip(histograms, kQueryOutcomes)) {
+    labels.insert_or_assign("outcome", std::string{outcome.label});
+    histogram.histogram = &family.Add(labels, kLatencyBuckets);
+  }
+  return histograms;
+}
 
 void RemoveDurabilityThroughput(std::string_view instance_name,
                                 prometheus::Family<prometheus::Histogram> &throughput_family,
@@ -105,6 +157,53 @@ void ObserveDurabilityThroughput(std::string const &instance_name, double bytes_
 
 }  // namespace
 
+void ReplicationFailureCounters::AddReplica(std::string_view const replica) const {
+  if (!family) return;
+  std::scoped_lock const lock{state->mutex};
+  if (state->by_replica.contains(replica)) return;
+  ReplicaSeries series{};
+  for (std::size_t outcome = 0; outcome < series.size(); ++outcome) {
+    for (std::size_t reason = 0; reason < series[outcome].size(); ++reason) {
+      series[outcome][reason] = &family->Add(ReplicationFailureSeries(labels,
+                                                                      replica,
+                                                                      static_cast<ReplicationFailureOutcome>(outcome),
+                                                                      static_cast<ReplicationFailureReason>(reason)));
+    }
+  }
+  state->by_replica.emplace(replica, series);
+}
+
+void ReplicationFailureCounters::RemoveReplica(std::string_view const replica) const {
+  std::scoped_lock const lock{state->mutex};
+  auto const it = state->by_replica.find(replica);
+  if (it == state->by_replica.end()) return;
+  RemoveSeries(*family, it->second);
+  state->by_replica.erase(it);
+}
+
+void ReplicationFailureCounters::Increment(std::string_view const replica, ReplicationFailureOutcome const outcome,
+                                           ReplicationFailureReason const reason) const {
+  std::scoped_lock const lock{state->mutex};
+  if (auto const it = state->by_replica.find(replica); it != state->by_replica.end()) {
+    it->second[std::to_underlying(outcome)][std::to_underlying(reason)]->Increment();
+  }
+}
+
+auto ReplicationFailureCounters::Total(ReplicationFailureOutcome const outcome) const -> int64_t {
+  std::scoped_lock const lock{state->mutex};
+  double total = 0;
+  for (auto const &series : state->by_replica | rv::values) {
+    for (auto const *const counter : series[std::to_underlying(outcome)]) total += counter->Value();
+  }
+  return static_cast<int64_t>(total);
+}
+
+void ReplicationFailureCounters::RemoveAll() const {
+  std::scoped_lock const lock{state->mutex};
+  for (auto const &series : state->by_replica | rv::values) RemoveSeries(*family, series);
+  state->by_replica.clear();
+}
+
 PrometheusMetrics::PrometheusMetrics()
     // Per-database families
     : vertex_count_family_{prometheus::BuildGauge()
@@ -119,6 +218,31 @@ PrometheusMetrics::PrometheusMetrics()
                              .Name("memgraph_disk_usage_bytes")
                              .Help("Disk usage of the database in bytes")
                              .Register(registry_)},
+      snapshot_running_seconds_family_{prometheus::BuildGauge()
+                                           .Name("memgraph_snapshot_running_seconds")
+                                           .Help("Time the running snapshot has taken so far; 0 when none is running")
+                                           .Register(registry_)},
+      gc_running_seconds_family_{
+          prometheus::BuildGauge()
+              .Name("memgraph_gc_running_seconds")
+              .Help("Time the running garbage collection has taken so far; 0 when none is running")
+              .Register(registry_)},
+      longest_transaction_seconds_family_{prometheus::BuildGauge()
+                                              .Name("memgraph_longest_transaction_seconds")
+                                              .Help("Age of the oldest open transaction; 0 when none is open")
+                                              .Register(registry_)},
+      last_snapshot_timestamp_seconds_family_{
+          prometheus::BuildGauge()
+              .Name("memgraph_last_snapshot_timestamp_seconds")
+              .Help("Unix time of the last snapshot, or of the last check that found nothing new to write; 0 until "
+                    "then")
+              .Register(registry_)},
+      snapshot_failures_family_{
+          prometheus::BuildCounter()
+              .Name("memgraph_snapshot_failures_total")
+              .Help("Snapshots that failed, by reason: no_space or write_error. Rarely, an aborted "
+                    "snapshot counts as write_error")
+              .Register(registry_)},
       db_memory_tracked_family_{prometheus::BuildGauge()
                                     .Name("memgraph_db_memory_tracked_bytes")
                                     .Help("Total tracked memory usage of the database in bytes")
@@ -316,6 +440,10 @@ PrometheusMetrics::PrometheusMetrics()
                                   .Name("memgraph_unwind_operator_total")
                                   .Help("Number of times Unwind operator was used")
                                   .Register(registry_)},
+      cardinality_scale_operator_family_{prometheus::BuildCounter()
+                                             .Name("memgraph_cardinality_scale_operator_total")
+                                             .Help("Number of times CardinalityScale operator was used")
+                                             .Register(registry_)},
       distinct_operator_family_{prometheus::BuildCounter()
                                     .Name("memgraph_distinct_operator_total")
                                     .Help("Number of times Distinct operator was used")
@@ -497,6 +625,16 @@ PrometheusMetrics::PrometheusMetrics()
                                    .Name("memgraph_transient_errors_total")
                                    .Help("Total number of transient errors")
                                    .Register(registry_)},
+      aborted_queries_family_{
+          prometheus::BuildCounter()
+              .Name("memgraph_aborted_queries_total")
+              .Help("Number of queries aborted, by reason. A memory limit hit inside a procedure counts as a failure.")
+              .Register(registry_)},
+      replication_failures_family_{prometheus::BuildCounter()
+                                       .Name("memgraph_replication_failures_total")
+                                       .Help("Number of commits a replica did not confirm, by replica, what happened "
+                                             "to the transaction, and why; a commit counts once per such replica")
+                                       .Register(registry_)},
       unreleased_delta_objects_family_{prometheus::BuildGauge()
                                            .Name("memgraph_unreleased_delta_objects")
                                            .Help("Total number of unreleased delta objects in memory")
@@ -541,6 +679,22 @@ PrometheusMetrics::PrometheusMetrics()
                                  .Name("memgraph_cold_databases")
                                  .Help("Current number of suspended (cold) databases")
                                  .Register(registry_)},
+      workers_family_{prometheus::BuildGauge()
+                          .Name("memgraph_workers")
+                          .Help("Worker threads that run client queries (--bolt-num-workers)")
+                          .Register(registry_)},
+      workers_busy_family_{prometheus::BuildGauge()
+                               .Name("memgraph_workers_busy")
+                               .Help("Worker threads running a query now, including queries waiting on a lock")
+                               .Register(registry_)},
+      worker_queue_length_family_{prometheus::BuildGauge()
+                                      .Name("memgraph_worker_queue_length")
+                                      .Help("Tasks queued on worker threads, including parallel query subtasks")
+                                      .Register(registry_)},
+      process_start_time_family_{prometheus::BuildGauge()
+                                     .Name("process_start_time_seconds")
+                                     .Help("Start time of the process since the Unix epoch, in seconds")
+                                     .Register(registry_)},
       database_suspend_latency_family_{prometheus::BuildHistogram()
                                            .Name("memgraph_database_suspend_latency_seconds")
                                            .Help("Latency of a successful database SUSPEND in seconds")
@@ -672,6 +826,11 @@ PrometheusMetrics::PrometheusMetrics()
                                           .Name("memgraph_query_execution_latency_seconds")
                                           .Help("Query execution latency in seconds")
                                           .Register(registry_)},
+      query_duration_family_{prometheus::BuildHistogram()
+                                 .Name("memgraph_query_duration_seconds")
+                                 .Help("Server time per query, from parsing to its last result or commit, by "
+                                       "outcome: success, failure, or aborted")
+                                 .Register(registry_)},
       snapshot_creation_latency_family_{prometheus::BuildHistogram()
                                             .Name("memgraph_snapshot_creation_latency_seconds")
                                             .Help("Snapshot creation latency in seconds")
@@ -792,7 +951,26 @@ PrometheusMetrics::PrometheusMetrics()
       wal_throughput_family_{prometheus::BuildHistogram()
                                  .Name("memgraph_wal_throughput_bytes_per_second")
                                  .Help("Throughput of WAL files sent to each replica during recovery, in bytes/s")
-                                 .Register(registry_)}
+                                 .Register(registry_)},
+      build_info_family_{prometheus::BuildGauge()
+                             .Name("memgraph_build_info")
+                             .Help("Always 1; the labels describe the running build")
+                             .Register(registry_)},
+      memory_limit_family_{prometheus::BuildGauge()
+                               .Name("memgraph_memory_limit_bytes")
+                               .Help("Limit on total tracked memory, in bytes; a licence limit lowers it, except an "
+                                     "AI_PLATFORM licence, which limits graph memory instead")
+                               .Register(registry_)},
+      memory_tracked_family_{prometheus::BuildGauge()
+                                 .Name("memgraph_memory_tracked_bytes")
+                                 .Help("Memory tracked against the memory limit, in bytes")
+                                 .Register(registry_)},
+      license_expiry_family_{prometheus::BuildGauge()
+                                 .Name("memgraph_license_expiry_timestamp_seconds")
+                                 .Help("Unix time the licence expires; +Inf if it never expires")
+                                 .Register(registry_)},
+      memory_limit_bytes_{memory_limit_family_.Add({})},
+      memory_tracked_bytes_{memory_tracked_family_.Add({})}
 #ifdef MG_ENTERPRISE
       ,
       instance_up_family_{prometheus::BuildGauge()
@@ -810,12 +988,28 @@ PrometheusMetrics::PrometheusMetrics()
       instance_last_response_seconds_family_{prometheus::BuildGauge()
                                                  .Name("memgraph_instance_last_response_seconds")
                                                  .Help("Seconds since the last successful response from the instance")
-                                                 .Register(registry_)}
+                                                 .Register(registry_)},
+      raft_term_family_{prometheus::BuildGauge()
+                            .Name("memgraph_raft_term")
+                            .Help("Current Raft term of this coordinator")
+                            .Register(registry_)},
+      raft_has_leader_family_{prometheus::BuildGauge()
+                                  .Name("memgraph_raft_has_leader")
+                                  .Help("1 if this coordinator knows of a Raft leader, 0 otherwise")
+                                  .Register(registry_)},
+      raft_follower_lag_entries_family_{prometheus::BuildGauge()
+                                            .Name("memgraph_raft_follower_lag_entries")
+                                            .Help("Raft log entries the follower is behind the leader; reported by "
+                                                  "the leader. A new leader reports stale values until each follower "
+                                                  "accepts an append")
+                                            .Register(registry_)}
 #endif
 {
   // Populate GlobalMetricHandles — only session, memory, and HA metrics
   prometheus::Labels const no_labels{};
 
+  process_start_time_ = &process_start_time_family_.Add(no_labels);
+  process_start_time_->Set(std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
   global.active_sessions = &active_sessions_family_.Add(no_labels);
   global.active_bolt_sessions = &active_bolt_sessions_family_.Add(no_labels);
   global.active_tcp_sessions = &active_tcp_sessions_family_.Add(no_labels);
@@ -826,6 +1020,9 @@ PrometheusMetrics::PrometheusMetrics()
   global.memory_res_bytes = &memory_res_family_.Add(no_labels);
   global.peak_memory_res_bytes = &peak_memory_res_family_.Add(no_labels);
 
+  auto const build = utils::GetBuildInfo();
+  build_info_family_.Add({{"version", build.version}, {"build_type", build.build_name}}).Set(1);
+
   global.database_suspends = &database_suspends_family_.Add(no_labels);
   global.database_resumes = &database_resumes_family_.Add(no_labels);
   global.cold_databases = &cold_databases_family_.Add(no_labels);
@@ -834,6 +1031,8 @@ PrometheusMetrics::PrometheusMetrics()
   // No-db fallback counters: same family as per-db, but with no database label.
   // Incremented only when a query fires outside any database context.
   global.transient_errors = &transient_errors_family_.Add(no_labels);
+  global.aborted_queries = AddLabelledCounters(aborted_queries_family_, no_labels, "reason", kAbortedQueryReasons);
+  global.query_duration_seconds = AddQueryDurations(query_duration_family_, no_labels);
   global.failed_query = &failed_query_family_.Add(no_labels);
   global.failed_prepare = &failed_prepare_family_.Add(no_labels);
   global.failed_pull = &failed_pull_family_.Add(no_labels);
@@ -905,6 +1104,17 @@ PrometheusMetrics::PrometheusMetrics()
   global.show_storage_info = &show_storage_info_family_.Add(no_labels);
 }
 
+void PrometheusMetrics::SetTransactionAgeResolver(TransactionAgeResolver resolver) {
+  transaction_age_resolver_ = std::move(resolver);
+}
+
+void PrometheusMetrics::SetWorkerPoolResolver(WorkerPoolResolver resolver) {
+  worker_pool_resolver_ = std::move(resolver);
+  workers_ = &workers_family_.Add({});
+  workers_busy_ = &workers_busy_family_.Add({});
+  worker_queue_length_ = &worker_queue_length_family_.Add({});
+}
+
 void PrometheusMetrics::SetStorageSnapshotResolver(StorageSnapshotResolver resolver) {
   storage_snapshot_resolver_ = std::move(resolver);
 }
@@ -912,6 +1122,10 @@ void PrometheusMetrics::SetStorageSnapshotResolver(StorageSnapshotResolver resol
 #ifdef MG_ENTERPRISE
 void PrometheusMetrics::SetInstanceStatusResolver(InstanceStatusResolver resolver) {
   instance_status_resolver_ = std::move(resolver);
+}
+
+void PrometheusMetrics::SetRaftStatusResolver(RaftStatusResolver resolver) {
+  raft_status_resolver_ = std::move(resolver);
 }
 #endif
 
@@ -949,6 +1163,14 @@ DatabaseMetricHandles PrometheusMetrics::CreateHandles(uint64_t entry_id) {
       .vertex_count = {&vertex_count_family_.Add(labels)},
       .edge_count = {&edge_count_family_.Add(labels)},
       .disk_usage_bytes = {&disk_usage_family_.Add(labels)},
+      .snapshot_running_seconds = {&snapshot_running_seconds_family_.Add(labels)},
+      .gc_running_seconds = {&gc_running_seconds_family_.Add(labels)},
+      .longest_transaction_seconds = {&longest_transaction_seconds_family_.Add(labels)},
+      .last_snapshot_timestamp_seconds = {&last_snapshot_timestamp_seconds_family_.Add(labels)},
+      .snapshot_failures_no_space = {&snapshot_failures_family_.Add(
+          {{kEntryLabel, std::to_string(entry_id)}, {"reason", "no_space"}})},
+      .snapshot_failures_write_error = {&snapshot_failures_family_.Add(
+          {{kEntryLabel, std::to_string(entry_id)}, {"reason", "write_error"}})},
       .db_memory_tracked_bytes = {&db_memory_tracked_family_.Add(labels)},
       .db_peak_memory_tracked_bytes = {&db_peak_memory_tracked_family_.Add(labels)},
       .db_storage_memory_tracked_bytes = {&db_storage_memory_tracked_family_.Add(labels)},
@@ -990,6 +1212,7 @@ DatabaseMetricHandles PrometheusMetrics::CreateHandles(uint64_t entry_id) {
       .merge_operator = {&merge_operator_family_.Add(labels)},
       .optional_operator = {&optional_operator_family_.Add(labels)},
       .unwind_operator = {&unwind_operator_family_.Add(labels)},
+      .cardinality_scale_operator = {&cardinality_scale_operator_family_.Add(labels)},
       .distinct_operator = {&distinct_operator_family_.Add(labels)},
       .union_operator = {&union_operator_family_.Add(labels)},
       .cartesian_operator = {&cartesian_operator_family_.Add(labels)},
@@ -1032,6 +1255,9 @@ DatabaseMetricHandles PrometheusMetrics::CreateHandles(uint64_t entry_id) {
       .successful_query = {&successful_query_family_.Add(labels)},
       .write_write_conflicts = {&write_write_conflicts_family_.Add(labels)},
       .transient_errors = {&transient_errors_family_.Add(labels)},
+      .aborted_queries = AddLabelledCounters(aborted_queries_family_, labels, "reason", kAbortedQueryReasons),
+      .query_duration_seconds = AddQueryDurations(query_duration_family_, labels),
+      .replication_failures = {.family = &replication_failures_family_, .labels = labels},
       .unreleased_delta_objects = {&unreleased_delta_objects_family_.Add(labels)},
       .read_query = {&read_query_family_.Add(labels)},
       .write_query = {&write_query_family_.Add(labels)},
@@ -1125,6 +1351,12 @@ void PrometheusMetrics::RemoveHandlesFromFamilies(DatabaseMetricHandles const &h
   vertex_count_family_.Remove(h.vertex_count.get());
   edge_count_family_.Remove(h.edge_count.get());
   disk_usage_family_.Remove(h.disk_usage_bytes.get());
+  snapshot_running_seconds_family_.Remove(h.snapshot_running_seconds.get());
+  gc_running_seconds_family_.Remove(h.gc_running_seconds.get());
+  longest_transaction_seconds_family_.Remove(h.longest_transaction_seconds.get());
+  last_snapshot_timestamp_seconds_family_.Remove(h.last_snapshot_timestamp_seconds.get());
+  snapshot_failures_family_.Remove(h.snapshot_failures_no_space.get());
+  snapshot_failures_family_.Remove(h.snapshot_failures_write_error.get());
   db_memory_tracked_family_.Remove(h.db_memory_tracked_bytes.get());
   db_peak_memory_tracked_family_.Remove(h.db_peak_memory_tracked_bytes.get());
   db_storage_memory_tracked_family_.Remove(h.db_storage_memory_tracked_bytes.get());
@@ -1166,6 +1398,7 @@ void PrometheusMetrics::RemoveHandlesFromFamilies(DatabaseMetricHandles const &h
   merge_operator_family_.Remove(h.merge_operator.get());
   optional_operator_family_.Remove(h.optional_operator.get());
   unwind_operator_family_.Remove(h.unwind_operator.get());
+  cardinality_scale_operator_family_.Remove(h.cardinality_scale_operator.get());
   distinct_operator_family_.Remove(h.distinct_operator.get());
   union_operator_family_.Remove(h.union_operator.get());
   cartesian_operator_family_.Remove(h.cartesian_operator.get());
@@ -1208,6 +1441,9 @@ void PrometheusMetrics::RemoveHandlesFromFamilies(DatabaseMetricHandles const &h
   successful_query_family_.Remove(h.successful_query.get());
   write_write_conflicts_family_.Remove(h.write_write_conflicts.get());
   transient_errors_family_.Remove(h.transient_errors.get());
+  for (auto const &counter : h.aborted_queries) aborted_queries_family_.Remove(counter.get());
+  for (auto const &histogram : h.query_duration_seconds) query_duration_family_.Remove(histogram.get());
+  h.replication_failures.RemoveAll();
   unreleased_delta_objects_family_.Remove(h.unreleased_delta_objects.get());
   read_query_family_.Remove(h.read_query.get());
   write_query_family_.Remove(h.write_query.get());
@@ -1288,6 +1524,8 @@ void PrometheusMetrics::UpdateGauges() {
 
   auto const snaps = db_uuids | rv::transform([&](auto const &uuid) { return ResolveStorageSnapshot(uuid); }) |
                      r::to<std::vector<StorageSnapshot>>();
+  auto const transaction_ages =
+      transaction_age_resolver_ ? transaction_age_resolver_() : std::map<utils::UUID, double>{};
 
   {
     std::shared_lock const lock{databases_.mutex};
@@ -1298,6 +1536,10 @@ void PrometheusMetrics::UpdateGauges() {
       it->handles.vertex_count.Set(static_cast<double>(snapshot.vertex_count));
       it->handles.edge_count.Set(static_cast<double>(snapshot.edge_count));
       it->handles.disk_usage_bytes.Set(static_cast<double>(snapshot.disk_usage));
+      it->handles.snapshot_running_seconds.Set(snapshot.snapshot_running_seconds);
+      it->handles.gc_running_seconds.Set(snapshot.gc_running_seconds);
+      auto const age = transaction_ages.find(it->uuid);
+      it->handles.longest_transaction_seconds.Set(age == transaction_ages.end() ? 0.0 : age->second);
       it->handles.db_memory_tracked_bytes.Set(static_cast<double>(snapshot.db_memory_tracked));
       it->handles.db_peak_memory_tracked_bytes.Set(static_cast<double>(snapshot.db_peak_memory_tracked));
       it->handles.db_storage_memory_tracked_bytes.Set(static_cast<double>(snapshot.db_storage_memory_tracked));
@@ -1307,8 +1549,53 @@ void PrometheusMetrics::UpdateGauges() {
   }
 
   global.memory_res_bytes->Set(static_cast<double>(utils::GetMemoryRES()));
+  memory_limit_bytes_.Set(static_cast<double>(utils::total_memory_tracker.HardLimit()));
+  memory_tracked_bytes_.Set(static_cast<double>(utils::total_memory_tracker.Amount()));
+
+  auto const valid_until = license::global_license_checker.GetLicenseInfo().WithLock([](auto const &info) {
+    return info && info->is_valid ? std::optional{info->license.valid_until} : std::nullopt;
+  });
+  if (valid_until) {
+    license_expiry_family_.Add({}).Set(*valid_until == 0 ? std::numeric_limits<double>::infinity()
+                                                         : static_cast<double>(*valid_until));
+  } else if (license_expiry_family_.Has({})) {
+    license_expiry_family_.Remove(&license_expiry_family_.Add({}));
+  }
+
+  if (worker_pool_resolver_) {
+    auto const pool = worker_pool_resolver_();
+    workers_->Set(static_cast<double>(pool.workers));
+    workers_busy_->Set(static_cast<double>(pool.busy));
+    worker_queue_length_->Set(static_cast<double>(pool.queued));
+  }
 
 #ifdef MG_ENTERPRISE
+  // The resolver returns nullopt on a data instance, so Raft series exist only on coordinators.
+  auto const raft = raft_status_resolver_ ? raft_status_resolver_() : std::nullopt;
+  if (raft) {
+    raft_term_family_.Add({}).Set(static_cast<double>(raft->term));
+    raft_has_leader_family_.Add({}).Set(raft->has_leader ? 1.0 : 0.0);
+  }
+
+  {
+    // Followers change with elections and membership, so series of coordinators no longer reported are removed.
+    std::scoped_lock const lock{raft_followers_.mutex};
+    decltype(raft_followers_.gauges) current;
+    if (raft) {
+      for (auto const &follower : raft->followers) {
+        prometheus::Labels const labels{{"mg_instance", follower.name}};
+        auto &lag = raft_follower_lag_entries_family_.Add(labels);
+        lag.Set(static_cast<double>(follower.lag_entries));
+        current.emplace(follower.name, &lag);
+      }
+    }
+    for (auto const &[name, gauge] : raft_followers_.gauges) {
+      if (current.contains(name)) continue;
+      raft_follower_lag_entries_family_.Remove(gauge);
+    }
+    raft_followers_.gauges = std::move(current);
+  }
+
   std::vector<coordination::InstanceStatus> instances;
   if (instance_status_resolver_) instances = instance_status_resolver_();
 
@@ -1400,7 +1687,7 @@ double HistogramPercentile(prometheus::Histogram const &h, double quantile) {
   uint64_t prev_count = 0;
   for (auto const &bucket : hdata.bucket) {
     if (static_cast<double>(bucket.cumulative_count) >= target) {
-      if (bucket.cumulative_count == prev_count) return prev_bound;
+      if (bucket.cumulative_count == prev_count || std::isinf(bucket.upper_bound)) return prev_bound;
       double const frac =
           (target - static_cast<double>(prev_count)) / static_cast<double>(bucket.cumulative_count - prev_count);
       return prev_bound + (frac * (bucket.upper_bound - prev_bound));
@@ -1437,7 +1724,7 @@ double MergedHistogramPercentile(std::vector<prometheus::ClientMetric::Histogram
     for (auto const &hd : hdatas) cumulative += hd.bucket[i].cumulative_count;
     double const upper = hdatas[0].bucket[i].upper_bound;
     if (static_cast<double>(cumulative) >= target) {
-      if (cumulative == prev_cumulative) return prev_bound;
+      if (cumulative == prev_cumulative || std::isinf(upper)) return prev_bound;
       double const frac =
           (target - static_cast<double>(prev_cumulative)) / static_cast<double>(cumulative - prev_cumulative);
       return prev_bound + (frac * (upper - prev_bound));
@@ -1594,6 +1881,10 @@ std::expected<std::vector<MetricInfo>, std::string> PrometheusMetrics::GetDbMetr
   out.push_back({"MergeOperator", "Operator", "Counter", static_cast<int64_t>(h.merge_operator.Value())});
   out.push_back({"OptionalOperator", "Operator", "Counter", static_cast<int64_t>(h.optional_operator.Value())});
   out.push_back({"UnwindOperator", "Operator", "Counter", static_cast<int64_t>(h.unwind_operator.Value())});
+  out.push_back({.name = "CardinalityScaleOperator",
+                 .type = "Operator",
+                 .metric_type = "Counter",
+                 .value = static_cast<int64_t>(h.cardinality_scale_operator.Value())});
   out.push_back({"DistinctOperator", "Operator", "Counter", static_cast<int64_t>(h.distinct_operator.Value())});
   out.push_back({"UnionOperator", "Operator", "Counter", static_cast<int64_t>(h.union_operator.Value())});
   out.push_back({"CartesianOperator", "Operator", "Counter", static_cast<int64_t>(h.cartesian_operator.Value())});
@@ -1681,6 +1972,18 @@ std::expected<std::vector<MetricInfo>, std::string> PrometheusMetrics::GetDbMetr
   out.push_back(
       {"WriteWriteConflicts", "Transaction", "Counter", static_cast<int64_t>(h.write_write_conflicts.Value())});
   out.push_back({"TransientErrors", "Transaction", "Counter", static_cast<int64_t>(h.transient_errors.Value())});
+  for (auto const &[counter, reason] : rv::zip(h.aborted_queries, kAbortedQueryReasons)) {
+    out.push_back({.name = std::string{reason.info_name},
+                   .type = "Transaction",
+                   .metric_type = "Counter",
+                   .value = static_cast<int64_t>(counter.Value())});
+  }
+  for (auto const &[index, outcome] : kReplicationFailureOutcomes | rv::enumerate) {
+    out.push_back({.name = std::string{outcome.info_name},
+                   .type = "Transaction",
+                   .metric_type = "Counter",
+                   .value = h.replication_failures.Total(static_cast<ReplicationFailureOutcome>(index))});
+  }
 
   // QueryType
   out.push_back({"ReadQuery", "QueryType", "Counter", static_cast<int64_t>(h.read_query.Value())});
@@ -1700,10 +2003,21 @@ std::expected<std::vector<MetricInfo>, std::string> PrometheusMetrics::GetDbMetr
 
   // Query
   AppendHistogramPercentiles(out, "QueryExecutionLatency", "Query", *h.query_execution_latency_seconds.get());
+  for (auto const &[histogram, outcome] : rv::zip(h.query_duration_seconds, kQueryOutcomes)) {
+    AppendHistogramPercentiles(out, std::string{outcome.info_name}, "Query", *histogram.get());
+  }
 
   // Snapshot
   AppendHistogramPercentiles(out, "SnapshotCreationLatency", "Snapshot", *h.snapshot_creation_latency_seconds.get());
   AppendHistogramPercentiles(out, "SnapshotRecoveryLatency", "Snapshot", *h.snapshot_recovery_latency_seconds.get());
+  out.push_back({.name = "SnapshotFailuresNoSpace",
+                 .type = "Snapshot",
+                 .metric_type = "Counter",
+                 .value = static_cast<int64_t>(h.snapshot_failures_no_space.Value())});
+  out.push_back({.name = "SnapshotFailuresWriteError",
+                 .type = "Snapshot",
+                 .metric_type = "Counter",
+                 .value = static_cast<int64_t>(h.snapshot_failures_write_error.Value())});
 
   return out;
 }
@@ -1763,6 +2077,7 @@ std::vector<MetricInfo> PrometheusMetrics::GetGlobalMetricsInfoForJson() {
   int64_t total_merge_operator = 0;
   int64_t total_optional_operator = 0;
   int64_t total_unwind_operator = 0;
+  int64_t total_cardinality_scale_operator = 0;
   int64_t total_distinct_operator = 0;
   int64_t total_union_operator = 0;
   int64_t total_cartesian_operator = 0;
@@ -1860,6 +2175,7 @@ std::vector<MetricInfo> PrometheusMetrics::GetGlobalMetricsInfoForJson() {
       total_merge_operator += static_cast<int64_t>(h.merge_operator.Value());
       total_optional_operator += static_cast<int64_t>(h.optional_operator.Value());
       total_unwind_operator += static_cast<int64_t>(h.unwind_operator.Value());
+      total_cardinality_scale_operator += static_cast<int64_t>(h.cardinality_scale_operator.Value());
       total_distinct_operator += static_cast<int64_t>(h.distinct_operator.Value());
       total_union_operator += static_cast<int64_t>(h.union_operator.Value());
       total_cartesian_operator += static_cast<int64_t>(h.cartesian_operator.Value());
@@ -1960,6 +2276,10 @@ std::vector<MetricInfo> PrometheusMetrics::GetGlobalMetricsInfoForJson() {
   out.push_back({"MergeOperator", "Operator", "Counter", total_merge_operator});
   out.push_back({"OptionalOperator", "Operator", "Counter", total_optional_operator});
   out.push_back({"UnwindOperator", "Operator", "Counter", total_unwind_operator});
+  out.push_back({.name = "CardinalityScaleOperator",
+                 .type = "Operator",
+                 .metric_type = "Counter",
+                 .value = total_cardinality_scale_operator});
   out.push_back({"DistinctOperator", "Operator", "Counter", total_distinct_operator});
   out.push_back({"UnionOperator", "Operator", "Counter", total_union_operator});
   out.push_back({"CartesianOperator", "Operator", "Counter", total_cartesian_operator});
@@ -2086,6 +2406,26 @@ std::vector<MetricInfo> PrometheusMetrics::GetGlobalMetricsInfoForJson() {
     int64_t const delta = *current - it->second;
     it->second = *current;
     info.value = delta;
+  }
+  return out;
+}
+
+std::vector<MetricInfo> PrometheusMetrics::GetProcessMetricsInfo() const {
+  std::vector<MetricInfo> out;
+  out.push_back({.name = "ProcessStartTime",
+                 .type = "General",
+                 .metric_type = "Gauge",
+                 .value = static_cast<int64_t>(process_start_time_->Value())});
+  if (worker_pool_resolver_) {
+    auto const pool = worker_pool_resolver_();
+    out.push_back(
+        {.name = "Workers", .type = "General", .metric_type = "Gauge", .value = static_cast<int64_t>(pool.workers)});
+    out.push_back(
+        {.name = "WorkersBusy", .type = "General", .metric_type = "Gauge", .value = static_cast<int64_t>(pool.busy)});
+    out.push_back({.name = "WorkerQueueLength",
+                   .type = "General",
+                   .metric_type = "Gauge",
+                   .value = static_cast<int64_t>(pool.queued)});
   }
   return out;
 }
@@ -2307,6 +2647,7 @@ nlohmann::json PrometheusMetrics::GetTelemetryCounters() const {
   int64_t merge_op = 0;
   int64_t optional_op = 0;
   int64_t unwind_op = 0;
+  int64_t cardinality_scale_op = 0;
   int64_t distinct_op = 0;
   int64_t union_op = 0;
   int64_t cartesian_op = 0;
@@ -2402,6 +2743,7 @@ nlohmann::json PrometheusMetrics::GetTelemetryCounters() const {
       merge_op += static_cast<int64_t>(h.merge_operator.Value());
       optional_op += static_cast<int64_t>(h.optional_operator.Value());
       unwind_op += static_cast<int64_t>(h.unwind_operator.Value());
+      cardinality_scale_op += static_cast<int64_t>(h.cardinality_scale_operator.Value());
       distinct_op += static_cast<int64_t>(h.distinct_operator.Value());
       union_op += static_cast<int64_t>(h.union_operator.Value());
       cartesian_op += static_cast<int64_t>(h.cartesian_operator.Value());
@@ -2499,6 +2841,7 @@ nlohmann::json PrometheusMetrics::GetTelemetryCounters() const {
     {"MergeOperator", merge_op},
     {"OptionalOperator", optional_op},
     {"UnwindOperator", unwind_op},
+    {"CardinalityScaleOperator", cardinality_scale_op},
     {"DistinctOperator", distinct_op},
     {"UnionOperator", union_op},
     {"CartesianOperator", cartesian_op},

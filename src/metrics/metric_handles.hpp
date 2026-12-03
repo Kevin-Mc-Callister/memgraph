@@ -11,9 +11,20 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+
 #include <prometheus/counter.h>
+#include <prometheus/family.h>
 #include <prometheus/gauge.h>
 #include <prometheus/histogram.h>
+#include <prometheus/labels.h>
 
 #include "utils/logging.hpp"
 
@@ -40,6 +51,72 @@ struct GaugeHandle {
     DMG_ASSERT(gauge);
     return gauge;
   }
+};
+
+// A value of a metric's label, and the name its series has in SHOW METRICS INFO.
+struct CounterLabelValue {
+  std::string_view label;
+  std::string_view info_name;
+};
+
+enum class AbortedQueryReason : uint8_t { MEMORY_LIMIT, TIMEOUT, TERMINATED, SHUTDOWN };
+
+// Indexed by AbortedQueryReason.
+inline constexpr std::array<CounterLabelValue, 4> kAbortedQueryReasons{{
+    {.label = "memory_limit", .info_name = "AbortedQueriesMemoryLimit"},
+    {.label = "timeout", .info_name = "AbortedQueriesTimeout"},
+    {.label = "terminated", .info_name = "AbortedQueriesTerminated"},
+    {.label = "shutdown", .info_name = "AbortedQueriesShutdown"},
+}};
+
+enum class QueryOutcome : uint8_t { SUCCESS, FAILURE, ABORTED };
+
+// Indexed by QueryOutcome.
+inline constexpr std::array<CounterLabelValue, 3> kQueryOutcomes{{
+    {.label = "success", .info_name = "QueryDurationSuccess"},
+    {.label = "failure", .info_name = "QueryDurationFailure"},
+    {.label = "aborted", .info_name = "QueryDurationAborted"},
+}};
+
+enum class ReplicationFailureOutcome : uint8_t { COMMITTED, ABORTED };
+
+// Indexed by ReplicationFailureOutcome.
+inline constexpr std::array<CounterLabelValue, 2> kReplicationFailureOutcomes{{
+    {.label = "committed", .info_name = "ReplicationFailuresCommitted"},
+    {.label = "aborted", .info_name = "ReplicationFailuresAborted"},
+}};
+
+enum class ReplicationFailureReason : uint8_t { NOT_IN_SYNC, RPC_ERROR, DIVERGED, TIMEOUT };
+
+// Indexed by ReplicationFailureReason.
+inline constexpr std::array<std::string_view, 4> kReplicationFailureReasons{
+    "not_in_sync", "rpc_error", "diverged", "timeout"};
+
+// Counts replication failures in one series per replica, outcome, and reason. Does nothing without a family.
+struct ReplicationFailureCounters {
+  // Indexed by ReplicationFailureOutcome, then ReplicationFailureReason.
+  using ReplicaSeries = std::array<std::array<prometheus::Counter *, kReplicationFailureReasons.size()>,
+                                   kReplicationFailureOutcomes.size()>;
+
+  // Every copy shares one State, so a series removed through one copy is never incremented through another.
+  struct State {
+    std::mutex mutex;
+    std::map<std::string, ReplicaSeries, std::less<>> by_replica;
+  };
+
+  prometheus::Family<prometheus::Counter> *family{nullptr};
+  // The database's entry label, or none for failures outside any database.
+  prometheus::Labels labels;
+  std::shared_ptr<State> state{std::make_shared<State>()};
+
+  // Creates the replica's series at 0, so that its first failure is an increase.
+  void AddReplica(std::string_view replica) const;
+  void RemoveReplica(std::string_view replica) const;
+  // Counts nothing for a replica that is not attached.
+  void Increment(std::string_view replica, ReplicationFailureOutcome outcome, ReplicationFailureReason reason) const;
+  // Sums the outcome's series across replicas and reasons.
+  auto Total(ReplicationFailureOutcome outcome) const -> int64_t;
+  void RemoveAll() const;
 };
 
 struct CounterHandle {
@@ -80,6 +157,13 @@ struct DatabaseMetricHandles {
   GaugeHandle vertex_count;
   GaugeHandle edge_count;
   GaugeHandle disk_usage_bytes;
+  GaugeHandle snapshot_running_seconds;
+  GaugeHandle gc_running_seconds;
+  GaugeHandle longest_transaction_seconds;
+  // Unix time the database was last confirmed snapshot-current; 0 until then.
+  GaugeHandle last_snapshot_timestamp_seconds;
+  CounterHandle snapshot_failures_no_space;
+  CounterHandle snapshot_failures_write_error;
 
   // Per-database memory tracking
   GaugeHandle db_memory_tracked_bytes;
@@ -125,6 +209,7 @@ struct DatabaseMetricHandles {
   CounterHandle merge_operator;
   CounterHandle optional_operator;
   CounterHandle unwind_operator;
+  CounterHandle cardinality_scale_operator;
   CounterHandle distinct_operator;
   CounterHandle union_operator;
   CounterHandle cartesian_operator;
@@ -177,6 +262,11 @@ struct DatabaseMetricHandles {
   CounterHandle successful_query;
   CounterHandle write_write_conflicts;
   CounterHandle transient_errors;
+  // Indexed by AbortedQueryReason.
+  std::array<CounterHandle, kAbortedQueryReasons.size()> aborted_queries;
+  // Indexed by QueryOutcome.
+  std::array<HistogramHandle, kQueryOutcomes.size()> query_duration_seconds;
+  ReplicationFailureCounters replication_failures;
   GaugeHandle unreleased_delta_objects;
 
   // Query type

@@ -1995,15 +1995,14 @@ class ExpressionEvaluatorPropertyLookup : public ExpressionEvaluatorTest<Storage
     return this->Eval(op);
   }
 
-  /// `{age: element.age, height: element.height}`. Two lookups on one identifier are what earn the
-  /// evaluation mode that loads the properties in one read.
+  /// `{age: element.age, height: element.height}`: two lookups on one identifier, so the answers
+  /// have to follow the identifier wherever it is rebound.
   auto MapOfAgeAndHeight() -> MapLiteral * {
     auto *map = this->storage.template Create<MapLiteral>(std::unordered_map<PropertyIx, Expression *>{
         {this->storage.GetPropertyIx(prop_age.first),
          this->storage.template Create<PropertyLookup>(identifier, this->storage.GetPropertyIx(prop_age.first))},
         {this->storage.GetPropertyIx(prop_height.first),
          this->storage.template Create<PropertyLookup>(identifier, this->storage.GetPropertyIx(prop_height.first))}});
-    memgraph::query::SetEvaluationModeOnPropertyLookups(*map);
     return map;
   }
 
@@ -3825,6 +3824,14 @@ TYPED_TEST(FunctionTest, Reverse) {
   EXPECT_TRUE(this->EvaluateFunction("REVERSE", TypedValue()).IsNull());
   EXPECT_EQ(this->EvaluateFunction("REVERSE", "abc").ValueString(), "cba");
   EXPECT_THROW(this->EvaluateFunction("REVERSE", "x", "y"), QueryRuntimeException);
+
+  EXPECT_THROW(this->EvaluateFunction("REVERSE", 132), QueryRuntimeException);
+  CompareList(this->EvaluateFunction("REVERSE", MakeTypedValueList(3, 4, 5)), MakeTypedValueList(5, 4, 3));
+  CompareList(this->EvaluateFunction("REVERSE", MakeTypedValueList()), MakeTypedValueList());
+  const auto nested = this->EvaluateFunction("REVERSE", MakeTypedValueList(MakeTypedValueList(1, 2), 3)).ValueList();
+  ASSERT_EQ(nested.size(), 2U);
+  EXPECT_EQ(nested[0].ValueInt(), 3);
+  CompareList(nested[1], MakeTypedValueList(1, 2));
 }
 
 TYPED_TEST(FunctionTest, ReverseNonAscii) {

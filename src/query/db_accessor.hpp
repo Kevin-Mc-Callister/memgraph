@@ -75,9 +75,13 @@ class SubgraphVertexAccessor final {
     return impl_ == v.impl_;
   }
 
-  auto InEdges(storage::View view) const -> decltype(impl_.InEdges(view));
+  /// Only edges of `edge_types` that are in the subgraph. As in the storage, an empty list means every type.
+  auto InEdges(storage::View view, const std::vector<storage::EdgeTypeId> &edge_types = {}) const
+      -> decltype(impl_.InEdges(view));
 
-  auto OutEdges(storage::View view) const -> decltype(impl_.OutEdges(view));
+  /// Only edges of `edge_types` that are in the subgraph. As in the storage, an empty list means every type.
+  auto OutEdges(storage::View view, const std::vector<storage::EdgeTypeId> &edge_types = {}) const
+      -> decltype(impl_.OutEdges(view));
 
   auto Labels(storage::View view) const { return impl_.Labels(view); }
 
@@ -679,6 +683,10 @@ class DbAccessor final {
 
   storage::EdgeTypeId NameToEdgeType(const std::string_view name) { return accessor_->NameToEdgeType(name); }
 
+  std::optional<storage::EdgeTypeId> NameToEdgeTypeIfExists(std::string_view name) const {
+    return accessor_->NameToEdgeTypeIfExists(name);
+  }
+
   const std::string &PropertyToName(storage::PropertyId prop) const { return accessor_->PropertyToName(prop); }
 
   const std::string &LabelToName(storage::LabelId label) const { return accessor_->LabelToName(label); }
@@ -702,6 +710,16 @@ class DbAccessor final {
   void Abort() { accessor_->Abort(); }
 
   storage::StorageMode GetStorageMode() const noexcept { return accessor_->GetPinnedStorageMode(); }
+
+  /// A deferred re-read of a property resolves to what it resolved to when the reference was made only
+  /// when nothing can change underneath it: snapshot reads over in-memory MVCC deltas.
+  bool IsSnapshotStable() const noexcept {
+    return GetStorageMode() == storage::StorageMode::IN_MEMORY_TRANSACTIONAL &&
+           accessor_->GetTransaction()->isolation_level == storage::IsolationLevel::SNAPSHOT_ISOLATION;
+  }
+
+  /// An embedding is stored as a VectorIndexId only while a vector index covers it.
+  bool CanHoldLazyVectorRefs() const noexcept { return IsSnapshotStable() && accessor_->HasVectorIndices(); }
 
   bool LabelIndexReady(storage::LabelId label) const { return accessor_->LabelIndexReady(label); }
 
@@ -1214,11 +1232,11 @@ class SubgraphDbAccessor final {
 
   std::optional<EdgeAccessor> FindEdge(storage::Gid edge_gid, storage::Gid from_vertex_gid, storage::View view);
 
-  Graph *getGraph();
+  Graph *getGraph() { return graph_; }
 
-  storage::StorageMode GetStorageMode() const noexcept;
+  storage::StorageMode GetStorageMode() const noexcept { return db_accessor_.GetStorageMode(); }
 
-  DbAccessor *GetAccessor();
+  DbAccessor *GetAccessor() { return &db_accessor_; }
 };
 
 class VirtualGraphDbAccessor final {
@@ -1246,11 +1264,11 @@ class VirtualGraphDbAccessor final {
 
   [[nodiscard]] std::shared_ptr<const VirtualNode> FindNode(storage::Gid synthetic_gid) const;
 
-  [[nodiscard]] VirtualGraph *getGraph() const;
+  [[nodiscard]] VirtualGraph *getGraph() const { return graph_; }
 
-  storage::StorageMode GetStorageMode() const noexcept;
+  storage::StorageMode GetStorageMode() const noexcept { return db_accessor_.GetStorageMode(); }
 
-  DbAccessor *GetAccessor();
+  DbAccessor *GetAccessor() { return &db_accessor_; }
 };
 
 }  // namespace memgraph::query

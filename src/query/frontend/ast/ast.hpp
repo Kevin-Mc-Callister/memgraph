@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <range/v3/view/transform.hpp>
+#include <string_view>
 #include <unordered_map>
 #include <variant>
 #include <vector>
@@ -1065,8 +1066,6 @@ class PropertyLookup : public Expression {
 
   const utils::TypeInfo &GetTypeInfo() const override { return kType; }
 
-  enum class EvaluationMode { GET_OWN_PROPERTY, GET_ALL_PROPERTIES };
-
   enum class LookupMode { REPLACE, APPEND };
 
   PropertyLookup() = default;
@@ -1094,7 +1093,6 @@ class PropertyLookup : public Expression {
   memgraph::query::Expression *expression_{nullptr};
   PropertyIx property_;
   std::vector<PropertyIx> property_path_;
-  memgraph::query::PropertyLookup::EvaluationMode evaluation_mode_{EvaluationMode::GET_OWN_PROPERTY};
   memgraph::query::PropertyLookup::LookupMode lookup_mode_{LookupMode::REPLACE};
   bool use_nested_property_update_{false};
 
@@ -1106,7 +1104,6 @@ class PropertyLookup : public Expression {
     for (size_t i = 0; i < property_path_.size(); ++i) {
       object->property_path_[i] = storage->GetPropertyIx(property_path_[i].name);
     }
-    object->evaluation_mode_ = evaluation_mode_;
     object->lookup_mode_ = lookup_mode_;
     object->use_nested_property_update_ = use_nested_property_update_;
     return object;
@@ -1843,6 +1840,10 @@ class EdgeAtom : public memgraph::query::PatternAtom {
  public:
   static const utils::TypeInfo kType;
 
+  /// Appended to every KSHORTEST refusal a v3.13 filter-only spelling can produce.
+  static constexpr std::string_view kKShortestWeightFirstHint =
+      "KSHORTEST takes the weight lambda first. To filter without a weight, write (e, n | 1) (e, n | <filter>).";
+
   const utils::TypeInfo &GetTypeInfo() const override { return kType; }
 
   enum class Type : uint8_t {
@@ -1940,10 +1941,11 @@ class EdgeAtom : public memgraph::query::PatternAtom {
   /// Filter lambda for variable length expands. Can have an empty expression, but identifiers must be valid, because an
   /// optimization pass may inline other expressions into this lambda.
   memgraph::query::EdgeAtom::Lambda filter_lambda_;
-  /// Used in weighted shortest path. It must have valid expressions and identifiers. In all other expand types, it is
-  /// empty.
+  /// Mandatory for WSHORTEST and ALLSHORTEST, optional for KSHORTEST, unset otherwise. Where set, its
+  /// expression and identifiers must be valid.
   memgraph::query::EdgeAtom::Lambda weight_lambda_;
-  /// Variable where the total weight for weighted shortest path will be stored.
+  /// Variable where a weighted expansion's total path weight will be stored. Set whenever
+  /// `weight_lambda_` is, named by the query or anonymous.
   memgraph::query::Identifier *total_weight_{nullptr};
   /// Limit for the number of paths returned in kshortest path expansion.
   memgraph::query::Expression *limit_{nullptr};

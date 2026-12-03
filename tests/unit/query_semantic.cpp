@@ -710,6 +710,29 @@ TYPED_TEST(TestSymbolGenerator, MatchVariablePathUsingIdentifier) {
   EXPECT_EQ(r.type(), Symbol::Type::EDGE_LIST);
 }
 
+// A variable-length relationship binds the list of relationships it matched, so it is typed as a
+// list. Inside the body of an EXISTS, a COUNT or a COLLECT it binds that same list, and so carries
+// the same type: whoever asks whether a symbol holds a single relationship gets one answer, wherever
+// the relationship was matched.
+TYPED_TEST(TestSymbolGenerator, VariableLengthEdgeInASubqueryBodyIsTypedAsAList) {
+  // MATCH (n) WHERE EXISTS { MATCH (n) -[r *1..2]-> (m) RETURN m } RETURN n
+  auto *variable_edge = EDGE_VARIABLE("r");
+  auto *variable_subquery = QUERY(SINGLE_QUERY(MATCH(PATTERN(NODE("n"), variable_edge, NODE("m"))), RETURN("m")));
+  auto *variable_query =
+      QUERY(SINGLE_QUERY(MATCH(PATTERN(NODE("n"))), WHERE(EXISTS_SUBQUERY(variable_subquery)), RETURN("n")));
+  auto variable_symbols = MakeSymbolTable(variable_query);
+  EXPECT_EQ(variable_symbols.at(*variable_edge->identifier_).type(), Symbol::Type::EDGE_LIST);
+
+  // MATCH (n) WHERE EXISTS { MATCH (n) -[s]-> (m) RETURN m } RETURN n
+  // A fixed-length relationship in the same position still binds one relationship.
+  auto *single_edge = EDGE("s");
+  auto *single_subquery = QUERY(SINGLE_QUERY(MATCH(PATTERN(NODE("n"), single_edge, NODE("m"))), RETURN("m")));
+  auto *single_query =
+      QUERY(SINGLE_QUERY(MATCH(PATTERN(NODE("n"))), WHERE(EXISTS_SUBQUERY(single_subquery)), RETURN("n")));
+  auto single_symbols = MakeSymbolTable(single_query);
+  EXPECT_EQ(single_symbols.at(*single_edge->identifier_).type(), Symbol::Type::EDGE);
+}
+
 TYPED_TEST(TestSymbolGenerator, MatchVariablePathUsingUnboundIdentifier) {
   // Test MATCH (n) -[r *..l.prop]- (m) MATCH (l) RETURN r
   auto prop = this->dba.NameToProperty("prop");
@@ -2096,171 +2119,6 @@ TYPED_TEST(TestSymbolGenerator, Subqueries) {
                 UNION(SINGLE_QUERY(MATCH(PATTERN(NODE("n"))), CALL_SUBQUERY(subquery), RETURN("n"))));
   symbol_table = MakeSymbolTable(query);
   ASSERT_EQ(symbol_table.max_position(), 13);
-}
-
-TYPED_TEST(TestSymbolGenerator, PropertyCachingSingleLookup) {
-  // WITH {icode: 0000} AS item
-  // RETURN {icode: item.icode} AS new_map;
-
-  auto prop1_key = this->storage.GetPropertyIx("icode");
-  auto prop1_val = PROPERTY_LOOKUP(this->dba, "item", this->dba.NameToProperty("icode"));
-
-  auto has_properties = MAP({prop1_key, LITERAL(0000)});
-  auto new_map = MAP({prop1_key, prop1_val});
-  auto query = QUERY(SINGLE_QUERY(WITH(has_properties, AS("item")), RETURN(new_map, AS("new_map"))));
-
-  memgraph::query::MakeSymbolTable(query);
-
-  auto prop1_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[prop1_key])->evaluation_mode_;
-
-  ASSERT_TRUE(prop1_eval_mode == PropertyLookup::EvaluationMode::GET_OWN_PROPERTY);
-}
-
-TYPED_TEST(TestSymbolGenerator, PropertyCachingTwoSingleLookups) {
-  // WITH {icode: 0000} AS item1, {icode: 1111} AS item2
-  // RETURN {icode1: item1.icode, icode2: item2.icode} AS new_map;
-
-  auto in_prop1_key = this->storage.GetPropertyIx("icode");
-  auto out_prop1_key = this->storage.GetPropertyIx("icode1");
-  auto out_prop1_val = PROPERTY_LOOKUP(this->dba, "item1", this->dba.NameToProperty("icode"));
-  auto out_prop2_key = this->storage.GetPropertyIx("icode2");
-  auto out_prop2_val = PROPERTY_LOOKUP(this->dba, "item2", this->dba.NameToProperty("icode"));
-
-  auto has_properties1 = MAP({in_prop1_key, LITERAL(0000)});
-  auto has_properties2 = MAP({in_prop1_key, LITERAL(1111)});
-  auto new_map = MAP({out_prop1_key, out_prop1_val}, {out_prop2_key, out_prop2_val});
-  auto query = QUERY(
-      SINGLE_QUERY(WITH(has_properties1, AS("item1"), has_properties2, AS("item2")), RETURN(new_map, AS("new_map"))));
-
-  memgraph::query::MakeSymbolTable(query);
-
-  auto prop1_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop1_key])->evaluation_mode_;
-  auto prop2_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop2_key])->evaluation_mode_;
-
-  ASSERT_TRUE(prop1_eval_mode == PropertyLookup::EvaluationMode::GET_OWN_PROPERTY);
-  ASSERT_TRUE(prop2_eval_mode == PropertyLookup::EvaluationMode::GET_OWN_PROPERTY);
-}
-
-TYPED_TEST(TestSymbolGenerator, PropertyCachingMultipleLookup) {
-  // WITH {icode: 0000, price: 10} AS item
-  // RETURN {icode: item.icode, price: item.price} AS new_map;
-
-  auto prop1_key = this->storage.GetPropertyIx("icode");
-  auto prop1_val = PROPERTY_LOOKUP(this->dba, "item", this->dba.NameToProperty("icode"));
-  auto prop2_key = this->storage.GetPropertyIx("price");
-  auto prop2_val = PROPERTY_LOOKUP(this->dba, "item", this->dba.NameToProperty("price"));
-
-  auto has_properties = MAP({prop1_key, LITERAL(0000)}, {prop2_key, LITERAL(10)});
-  auto new_map = MAP({prop1_key, prop1_val}, {prop2_key, prop2_val});
-  auto query = QUERY(SINGLE_QUERY(WITH(has_properties, AS("item")), RETURN(new_map, AS("new_map"))));
-
-  memgraph::query::MakeSymbolTable(query);
-
-  auto prop1_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[prop1_key])->evaluation_mode_;
-  auto prop2_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[prop2_key])->evaluation_mode_;
-
-  ASSERT_TRUE(prop1_eval_mode == PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES);
-  ASSERT_TRUE(prop2_eval_mode == PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES);
-}
-
-TYPED_TEST(TestSymbolGenerator, PropertyCachingTwoMultipleLookups) {
-  // WITH {icode: 0000, price: 10} AS item1, {icode: 1111, price: 16} AS item2
-  // RETURN {icode1: item1.icode, price1: item1.price, icode2: item2.icode, price2: item2.price} AS new_map;
-
-  auto in_prop1_key = this->storage.GetPropertyIx("icode");
-  auto in_prop2_key = this->storage.GetPropertyIx("price");
-
-  auto out_prop1_key = this->storage.GetPropertyIx("icode1");
-  auto out_prop1_val = PROPERTY_LOOKUP(this->dba, "item1", this->dba.NameToProperty("icode"));
-  auto out_prop2_key = this->storage.GetPropertyIx("price1");
-  auto out_prop2_val = PROPERTY_LOOKUP(this->dba, "item1", this->dba.NameToProperty("price"));
-  auto out_prop3_key = this->storage.GetPropertyIx("icode2");
-  auto out_prop3_val = PROPERTY_LOOKUP(this->dba, "item2", this->dba.NameToProperty("icode"));
-  auto out_prop4_key = this->storage.GetPropertyIx("price2");
-  auto out_prop4_val = PROPERTY_LOOKUP(this->dba, "item2", this->dba.NameToProperty("price"));
-
-  auto has_properties1 = MAP({in_prop1_key, LITERAL(0000)}, {in_prop2_key, LITERAL(10)});
-  auto has_properties2 = MAP({in_prop1_key, LITERAL(1111)}, {in_prop2_key, LITERAL(16)});
-  auto new_map = MAP({out_prop1_key, out_prop1_val},
-                     {out_prop2_key, out_prop2_val},
-                     {out_prop3_key, out_prop3_val},
-                     {out_prop4_key, out_prop4_val});
-  auto query = QUERY(
-      SINGLE_QUERY(WITH(has_properties1, AS("item1"), has_properties2, AS("item2")), RETURN(new_map, AS("new_map"))));
-
-  memgraph::query::MakeSymbolTable(query);
-
-  auto prop1_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop1_key])->evaluation_mode_;
-  auto prop2_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop2_key])->evaluation_mode_;
-  auto prop3_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop3_key])->evaluation_mode_;
-  auto prop4_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop4_key])->evaluation_mode_;
-
-  ASSERT_TRUE(prop1_eval_mode == PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES);
-  ASSERT_TRUE(prop2_eval_mode == PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES);
-  ASSERT_TRUE(prop3_eval_mode == PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES);
-  ASSERT_TRUE(prop4_eval_mode == PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES);
-}
-
-TYPED_TEST(TestSymbolGenerator, PropertyCachingMixedLookups1) {
-  // WITH {icode: 0000, price: 10} AS item1, {icode: 1111, price: 16} AS item2
-  // RETURN {icode1: item1.icode, price1: item1.price, icode2: item2.icode} AS new_map;
-
-  auto in_prop1_key = this->storage.GetPropertyIx("icode");
-  auto in_prop2_key = this->storage.GetPropertyIx("price");
-
-  auto out_prop1_key = this->storage.GetPropertyIx("icode1");
-  auto out_prop1_val = PROPERTY_LOOKUP(this->dba, "item1", this->dba.NameToProperty("icode"));
-  auto out_prop2_key = this->storage.GetPropertyIx("price1");
-  auto out_prop2_val = PROPERTY_LOOKUP(this->dba, "item1", this->dba.NameToProperty("price"));
-  auto out_prop3_key = this->storage.GetPropertyIx("icode2");
-  auto out_prop3_val = PROPERTY_LOOKUP(this->dba, "item2", this->dba.NameToProperty("icode"));
-
-  auto has_properties1 = MAP({in_prop1_key, LITERAL(0000)}, {in_prop2_key, LITERAL(10)});
-  auto has_properties2 = MAP({in_prop1_key, LITERAL(1111)}, {in_prop2_key, LITERAL(16)});
-  auto new_map = MAP({out_prop1_key, out_prop1_val}, {out_prop2_key, out_prop2_val}, {out_prop3_key, out_prop3_val});
-  auto query = QUERY(
-      SINGLE_QUERY(WITH(has_properties1, AS("item1"), has_properties2, AS("item2")), RETURN(new_map, AS("new_map"))));
-
-  memgraph::query::MakeSymbolTable(query);
-
-  auto prop1_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop1_key])->evaluation_mode_;
-  auto prop2_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop2_key])->evaluation_mode_;
-  auto prop3_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop3_key])->evaluation_mode_;
-
-  ASSERT_TRUE(prop1_eval_mode == PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES);
-  ASSERT_TRUE(prop2_eval_mode == PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES);
-  ASSERT_TRUE(prop3_eval_mode == PropertyLookup::EvaluationMode::GET_OWN_PROPERTY);
-}
-
-TYPED_TEST(TestSymbolGenerator, PropertyCachingMixedLookups2) {
-  // WITH {icode: 0000, price: 10} AS item1, {icode: 1111, price: 16} AS item2
-  // RETURN {icode1: item1.icode, icode2: item2.icode, price2: item2.price} AS new_map;
-
-  auto in_prop1_key = this->storage.GetPropertyIx("icode");
-  auto in_prop2_key = this->storage.GetPropertyIx("price");
-
-  auto out_prop1_key = this->storage.GetPropertyIx("icode1");
-  auto out_prop1_val = PROPERTY_LOOKUP(this->dba, "item1", this->dba.NameToProperty("icode"));
-  auto out_prop3_key = this->storage.GetPropertyIx("icode2");
-  auto out_prop3_val = PROPERTY_LOOKUP(this->dba, "item2", this->dba.NameToProperty("icode"));
-  auto out_prop4_key = this->storage.GetPropertyIx("price2");
-  auto out_prop4_val = PROPERTY_LOOKUP(this->dba, "item2", this->dba.NameToProperty("price"));
-
-  auto has_properties1 = MAP({in_prop1_key, LITERAL(0000)}, {in_prop2_key, LITERAL(10)});
-  auto has_properties2 = MAP({in_prop1_key, LITERAL(1111)}, {in_prop2_key, LITERAL(16)});
-  auto new_map = MAP({out_prop1_key, out_prop1_val}, {out_prop3_key, out_prop3_val}, {out_prop4_key, out_prop4_val});
-  auto query = QUERY(
-      SINGLE_QUERY(WITH(has_properties1, AS("item1"), has_properties2, AS("item2")), RETURN(new_map, AS("new_map"))));
-
-  memgraph::query::MakeSymbolTable(query);
-
-  auto prop1_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop1_key])->evaluation_mode_;
-  auto prop3_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop3_key])->evaluation_mode_;
-  auto prop4_eval_mode = dynamic_cast<PropertyLookup *>(new_map->elements_[out_prop4_key])->evaluation_mode_;
-
-  ASSERT_TRUE(prop1_eval_mode == PropertyLookup::EvaluationMode::GET_OWN_PROPERTY);
-  ASSERT_TRUE(prop3_eval_mode == PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES);
-  ASSERT_TRUE(prop4_eval_mode == PropertyLookup::EvaluationMode::GET_ALL_PROPERTIES);
 }
 
 TYPED_TEST(TestSymbolGenerator, PatternComprehensionInReturn) {

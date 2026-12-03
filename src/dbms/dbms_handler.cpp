@@ -25,7 +25,6 @@
 #include "dbms/constants.hpp"
 #include "dbms/global.hpp"
 #include "dbms/rpc.hpp"
-#include "license/license.hpp"
 #include "memory/global_memory_control.hpp"  // memory::PurgeUnusedMemory (synchronous reclaim on suspend)
 #include "query/db_accessor.hpp"
 #include "query/exceptions.hpp"
@@ -75,6 +74,35 @@ void RestoreReplication(replication::RoleMainData &mainData, DatabaseAccess db_a
     spdlog::info("Replica {} restored for {}.", instance_client.name_, db_acc->name());
   }
   spdlog::info("Replication role restored to MAIN.");
+}
+
+// Seconds elapsed since `start_steady_ms`, a steady_clock reading in milliseconds.
+double SecondsSince(int64_t start_steady_ms) {
+  auto const now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  return static_cast<double>(now_ms - start_steady_ms) / 1000.0;
+}
+
+metrics::StorageSnapshot MetricsSnapshot(Database &db) {
+  auto const info = db.storage()->GetBaseInfo();
+  metrics::StorageSnapshot snapshot{.vertex_count = info.vertex_count,
+                                    .edge_count = info.edge_count,
+                                    .disk_usage = info.disk_usage,
+                                    .db_memory_tracked = db.DbMemoryUsage(),
+                                    .db_peak_memory_tracked = db.DbPeakMemoryUsage(),
+                                    .db_storage_memory_tracked = db.DbStorageMemoryUsage(),
+                                    .db_embedding_memory_tracked = db.DbEmbeddingMemoryUsage(),
+                                    .db_query_memory_tracked = db.DbQueryMemoryUsage()};
+  if (auto const *mem = dynamic_cast<storage::InMemoryStorage const *>(db.storage())) {
+    if (auto const progress = mem->TryGetSnapshotProgress(); progress && progress->start_steady_ms > 0) {
+      snapshot.snapshot_running_seconds = SecondsSince(progress->start_steady_ms);
+    }
+    if (auto const gc = mem->TryGetGcRunInfo(); gc && gc->start_steady_ms > 0) {
+      snapshot.gc_running_seconds = SecondsSince(gc->start_steady_ms);
+    }
+  }
+  return snapshot;
 }
 }  // namespace
 
@@ -798,7 +826,8 @@ DbmsHandler::NewResultT DbmsHandler::New_(storage::Config storage_config, system
   auto new_db = db_handler_.New(storage_config);
 
   if (new_db) {  // Success
-                 // Save delta
+    if (ttl_user_check_) (*new_db)->storage()->ttl_.SetUserCheck(ttl_user_check_);
+    // Save delta
     UpdateDurability(storage_config);
     if (txn) {
       txn->AddAction<CreateDatabase>(storage_config.salient, new_db.value());
@@ -937,43 +966,20 @@ std::optional<memgraph::metrics::StorageSnapshot> DbmsHandler::TryGetStorageSnap
   try {
     auto rd = std::shared_lock{lock_};
     auto db = Get_(uuid);
-    auto const info = db->storage()->GetBaseInfo();
-    return memgraph::metrics::StorageSnapshot{.vertex_count = info.vertex_count,
-                                              .edge_count = info.edge_count,
-                                              .disk_usage = info.disk_usage,
-                                              .db_memory_tracked = db->DbMemoryUsage(),
-                                              .db_peak_memory_tracked = db->DbPeakMemoryUsage(),
-                                              .db_storage_memory_tracked = db->DbStorageMemoryUsage(),
-                                              .db_embedding_memory_tracked = db->DbEmbeddingMemoryUsage(),
-                                              .db_query_memory_tracked = db->DbQueryMemoryUsage()};
+    return MetricsSnapshot(*db.get());
   } catch (UnknownDatabaseException const &) {
     return std::nullopt;
   }
 #else
   auto db_opt = db_gatekeeper_.access();
   if (!db_opt) return std::nullopt;
-  auto const info = (*db_opt)->storage()->GetBaseInfo();
-  return memgraph::metrics::StorageSnapshot{.vertex_count = info.vertex_count,
-                                            .edge_count = info.edge_count,
-                                            .disk_usage = info.disk_usage,
-                                            .db_memory_tracked = (*db_opt)->DbMemoryUsage(),
-                                            .db_peak_memory_tracked = (*db_opt)->DbPeakMemoryUsage(),
-                                            .db_storage_memory_tracked = (*db_opt)->DbStorageMemoryUsage(),
-                                            .db_embedding_memory_tracked = (*db_opt)->DbEmbeddingMemoryUsage(),
-                                            .db_query_memory_tracked = (*db_opt)->DbQueryMemoryUsage()};
+  return MetricsSnapshot(*db_opt->get());
 #endif
 }
 
 void DbmsHandler::RecoverStorageReplication(DatabaseAccess db_acc, replication::RoleMainData &role_main_data) {
-  auto const is_enterprise = license::global_license_checker.IsEnterpriseValidFast();
-  if (is_enterprise || db_acc->name() == dbms::kDefaultDB) {
-    // Handle global replication state
-    spdlog::info("Replication configuration will be stored and will be automatically restored in case of a crash.");
-    // RECOVER REPLICA CONNECTIONS
-    memgraph::dbms::RestoreReplication(role_main_data, db_acc);
-  } else if (!role_main_data.registered_replicas_.empty()) {
-    spdlog::warn("Multi-tenant replication is currently not supported!");
-  }
+  spdlog::info("Replication configuration will be stored and will be automatically restored in case of a crash.");
+  memgraph::dbms::RestoreReplication(role_main_data, db_acc);
 }
 
 void DbmsHandler::RestoreTriggers(query::InterpreterContext *ic) {
@@ -1594,8 +1600,8 @@ DbmsHandler::ResumeResult DbmsHandler::Resume_(std::string_view name, system::Tr
         if (txn) txn->AddAction<ResumeDatabase>(salient.uuid, acc);
         spdlog::info("hot/cold: database '{}' resumed (COLD -> HOT)", name);
       });
-      best_effort("post-publish resume arm", [&] {
-        if (on_published_) on_published_(acc);
+      best_effort("applying the TTL user check", [&] {
+        if (ttl_user_check_) acc->storage()->ttl_.SetUserCheck(ttl_user_check_);
       });
       // Winner's own successful publish: a real COLD -> HOT rebuild, so already_hot is false.
       if (already_hot) *already_hot = false;

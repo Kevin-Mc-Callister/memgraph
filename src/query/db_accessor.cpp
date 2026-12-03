@@ -125,12 +125,6 @@ std::optional<EdgeAccessor> SubgraphDbAccessor::FindEdge(storage::Gid edge_gid, 
   return std::nullopt;
 }
 
-query::Graph *SubgraphDbAccessor::getGraph() { return graph_; }
-
-storage::StorageMode SubgraphDbAccessor::GetStorageMode() const noexcept { return db_accessor_.GetStorageMode(); }
-
-DbAccessor *SubgraphDbAccessor::GetAccessor() { return &db_accessor_; }
-
 VirtualGraphDbAccessor::VirtualGraphDbAccessor(query::DbAccessor db_accessor, VirtualGraph *graph)
     : db_accessor_(db_accessor), graph_(graph) {}
 
@@ -169,12 +163,6 @@ std::shared_ptr<const VirtualNode> VirtualGraphDbAccessor::FindNode(storage::Gid
   return graph_->FindNode(synthetic_gid);
 }
 
-VirtualGraph *VirtualGraphDbAccessor::getGraph() const { return graph_; }
-
-storage::StorageMode VirtualGraphDbAccessor::GetStorageMode() const noexcept { return db_accessor_.GetStorageMode(); }
-
-DbAccessor *VirtualGraphDbAccessor::GetAccessor() { return &db_accessor_; }
-
 VertexAccessor SubgraphVertexAccessor::GetVertexAccessor() const { return impl_; }
 
 storage::Result<storage::PropertyValue> SubgraphVertexAccessor::GetProperty(storage::View view,
@@ -197,12 +185,14 @@ auto KeptIn(Graph const *graph) {
 
 }  // namespace
 
-storage::Result<ExpandedEdgesResult> SubgraphVertexAccessor::OutEdges(storage::View view) const {
-  return impl_.impl_.OutEdges(view, {}).transform(KeptIn(graph_));
+storage::Result<ExpandedEdgesResult> SubgraphVertexAccessor::OutEdges(
+    storage::View view, const std::vector<storage::EdgeTypeId> &edge_types) const {
+  return impl_.impl_.OutEdges(view, edge_types).transform(KeptIn(graph_));
 }
 
-storage::Result<ExpandedEdgesResult> SubgraphVertexAccessor::InEdges(storage::View view) const {
-  return impl_.impl_.InEdges(view, {}).transform(KeptIn(graph_));
+storage::Result<ExpandedEdgesResult> SubgraphVertexAccessor::InEdges(
+    storage::View view, const std::vector<storage::EdgeTypeId> &edge_types) const {
+  return impl_.impl_.InEdges(view, edge_types).transform(KeptIn(graph_));
 }
 
 bool DbAccessor::TextIndexExists(const std::string &index_name) const { return accessor_->TextIndexExists(index_name); }

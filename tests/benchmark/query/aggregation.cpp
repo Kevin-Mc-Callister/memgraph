@@ -336,6 +336,70 @@ void SumAvgNumeric(benchmark::State &state) {
   RunQuery(state, "MATCH (:Hub)-[:HAS]->(i:Item) RETURN sum(i.value) AS total, avg(i.value) AS mean");
 }
 
+// ------------------------------------------------------------------------- projection ----
+
+// Three properties of one node, returned rather than aggregated. An aggregation's inner expression is
+// evaluated by the operator below the projection, so a projection is the shape where a rewrite that
+// sits above the read can reach the lookups at all.
+void ProjectThreeProperties(benchmark::State &state) {
+  RunQuery(state,
+           "MATCH (:Hub)-[:HAS]->(i:Item) "
+           "RETURN i.value AS v, i.quantity AS q, i.category AS c");
+}
+
+// A projection whose lookups cannot all be read in one pass. A disjunction may never evaluate its
+// second operand, so reading what it names ahead of the row's turn would do work the query avoids
+// and could refuse a query that answers. Those lookups are therefore left where they are, and the
+// row pays for the pass that reads the rest as well as for whatever the leftovers cost.
+void ProjectWithLookupsBehindADisjunction(benchmark::State &state) {
+  RunQuery(state,
+           "MATCH (:Hub)-[:HAS]->(i:Item) "
+           "RETURN i.value AS v, i.quantity AS q, i.category = 'a' OR i.region = 'b' AS flag");
+}
+
+// The same shape with the leftover lookups inside a map literal, which is left alone for its own
+// reason: a map is built from its entries rather than read from a frame.
+void ProjectWithLookupsInsideAMap(benchmark::State &state) {
+  RunQuery(state,
+           "MATCH (:Hub)-[:HAS]->(i:Item) "
+           "RETURN i.value AS v, i.quantity AS q, {category: i.category, region: i.region} AS m");
+}
+
+// Every lookup inside a map literal, which the pass does not enter, so each reads the record for
+// itself.
+void ProjectAMapOfFourProperties(benchmark::State &state) {
+  RunQuery(state,
+           "MATCH (:Hub)-[:HAS]->(i:Item) "
+           "RETURN {category: i.category, region: i.region, value: i.value, quantity: i.quantity} AS m");
+}
+
+// One property named twice inside a map literal, so the record is read twice for it with nothing
+// able to make that once.
+void ProjectAMapNamingOnePropertyTwice(benchmark::State &state) {
+  RunQuery(state,
+           "MATCH (:Hub)-[:HAS]->(i:Item) "
+           "RETURN {first: i.value, second: i.value} AS m");
+}
+
+// What a projection pays for naming one property twice.
+void ProjectOnePropertyTwice(benchmark::State &state) {
+  RunQuery(state, "MATCH (:Hub)-[:HAS]->(i:Item) RETURN i.value AS v, i.value AS w");
+}
+
+// The control for the projection: one lookup, so there is nothing to read in one pass and nothing to
+// save. A change that reads a row's properties together must leave this where it is.
+void ProjectOneProperty(benchmark::State &state) {
+  RunQuery(state, "MATCH (:Hub)-[:HAS]->(i:Item) RETURN i.value AS v");
+}
+
+// Lookups spread over two symbols, which the rewrite is not allowed to merge: they are reads of
+// different records and batching them would mean reading a record before the row names it.
+void ProjectAcrossTwoSymbols(benchmark::State &state) {
+  RunQuery(state,
+           "MATCH (h:Hub)-[:HAS]->(i:Item) "
+           "RETURN h.id AS hub, i.value AS v, i.quantity AS q");
+}
+
 // ------------------------------------------------------------------------- grouping keys ----
 
 // Sixteen groups, skewed, three properties per row.
@@ -532,6 +596,14 @@ BENCHMARK(RepeatedPropertyRead)->Unit(kUnit);
 BENCHMARK(SinglePropertyRead)->Unit(kUnit);
 BENCHMARK(TwoDistinctProperties)->Unit(kUnit);
 BENCHMARK(SumAvgNumeric)->Unit(kUnit);
+BENCHMARK(ProjectThreeProperties)->Unit(kUnit);
+BENCHMARK(ProjectWithLookupsBehindADisjunction)->Unit(kUnit);
+BENCHMARK(ProjectWithLookupsInsideAMap)->Unit(kUnit);
+BENCHMARK(ProjectAMapOfFourProperties)->Unit(kUnit);
+BENCHMARK(ProjectAMapNamingOnePropertyTwice)->Unit(kUnit);
+BENCHMARK(ProjectOnePropertyTwice)->Unit(kUnit);
+BENCHMARK(ProjectOneProperty)->Unit(kUnit);
+BENCHMARK(ProjectAcrossTwoSymbols)->Unit(kUnit);
 BENCHMARK(GroupBySingleKey)->Unit(kUnit);
 BENCHMARK(GroupByComposite)->Unit(kUnit);
 BENCHMARK(GroupByHighCardinality)->Unit(kUnit);

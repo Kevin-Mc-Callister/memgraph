@@ -35,6 +35,7 @@
 #include "communication/v2/server.hpp"
 #include "communication/websocket/server.hpp"
 #include "coordination/coordinator_state.hpp"
+#include "coordination/raft_status.hpp"
 #include "dbms/constants.hpp"
 #include "dbms/dbms_handler.hpp"
 #include "dbms/inmemory/two_pc_commit_cache.hpp"
@@ -244,6 +245,48 @@ void WaitForShutdownSignal(const std::function<void()> &shutdown_fun) {
 
   spdlog::info("Received signal {}, shutting down...", sig);
   shutdown_fun();
+}
+
+// The port the Bolt server listens on: MEMGRAPH_BOLT_PORT, when set, overrides --bolt-port.
+int BoltPort() {
+  if (auto const *env_bolt_port = std::getenv(kMgBoltPort); env_bolt_port) {
+    return std::stoi(env_bolt_port);
+  }
+  return FLAGS_bolt_port;
+}
+
+// Bolt uses TLS only when both the key and the certificate are given.
+bool BoltUsesTls() { return !FLAGS_bolt_key_file.empty() && !FLAGS_bolt_cert_file.empty(); }
+
+// The Bolt URI for reaching this server from the same machine (or container). A wildcard bind address is reached
+// through localhost; with TLS on, bolt+ssc accepts the server's certificate even when it is self-signed.
+std::string LocalBoltUri() {
+  std::string_view const address = FLAGS_bolt_address;
+  std::string host = "localhost";
+  if (!address.empty() && address != "0.0.0.0" && address != "::") {
+    host = address.contains(':') ? fmt::format("[{}]", address) : std::string{address};
+  }
+  auto const *scheme = BoltUsesTls() ? "bolt+ssc" : "bolt";
+  return fmt::format("{}://{}:{}", scheme, host, BoltPort());
+}
+
+// Points users at Memgraph Agent: how to run it when it is installed (the Docker images ship it), otherwise where to
+// get it. Matches the hint mgconsole shows on startup. mgagent doesn't connect to anything by default, so the command
+// includes --connect for this server.
+std::string MgAgentStartupMessage() {
+  constexpr std::string_view kDescription = "Memgraph Agent (mgagent), an AI-powered terminal assistant for Memgraph";
+  auto const *path = std::getenv("PATH");
+  if (!memgraph::utils::FindExecutableInPath("mgagent", path ? path : "")) {
+    return fmt::format("Try {}: https://memgraph.com/download#memgraph-agent", kDescription);
+  }
+  auto const command = fmt::format("mgagent --connect {}", LocalBoltUri());
+  // The images set this for telemetry; there mgagent runs inside the container, next to this server.
+  auto const *telemetry_id = std::getenv("MEMGRAPH_TELEMETRY_ID");
+  if (telemetry_id && std::string_view{telemetry_id} == "DOCKER") {
+    return fmt::format(
+        "{}, is installed in this image. Try it with: docker exec -it <container> {}", kDescription, command);
+  }
+  return fmt::format("{}, is installed. Try it by running: {}", kDescription, command);
 }
 
 // Cleans all folders and files that aren't necessary anymore
@@ -471,6 +514,7 @@ int main(int argc, char **argv) {
   }
   std::cout << "You are running Memgraph v" << gflags::VersionString() << std::endl;
   std::cout << "To get started with Memgraph, visit https://memgr.ph/start" << std::endl;
+  std::cout << MgAgentStartupMessage() << '\n' << std::flush;
 
   // Logged as an error as well as printed: once the process reaches the limit, the allocator can no longer return
   // memory to the OS and resident memory only grows, and the log is what reaches log collectors.
@@ -481,14 +525,14 @@ int main(int argc, char **argv) {
           fmt::format("Max virtual memory areas vm.max_map_count {} is too low, increase to at least {}",
                       vm_max_map_count.value(),
                       kMgVmMaxMapCount);
-      std::cout << message << '\n';
+      std::cout << message << '\n' << std::flush;
       spdlog::error("{}", message);
     }
   } else {
     auto const message =
         fmt::format("Can't get info on vm.max_map_count, check whether it is too low, vm.max_map_count is at least {}",
                     kMgVmMaxMapCount);
-    std::cout << message << '\n';
+    std::cout << message << '\n' << std::flush;
     spdlog::warn("{}", message);
   }
 
@@ -554,8 +598,8 @@ int main(int argc, char **argv) {
   // register all runtime settings
   memgraph::license::RegisterLicenseSettings(memgraph::license::global_license_checker, *settings);
 
-  memgraph::license::global_license_checker.CheckEnvLicense(*settings);
-  if (!FLAGS_organization_name.empty() && !FLAGS_license_key.empty()) {
+  memgraph::license::global_license_checker.CheckEnvLicense();
+  if (!FLAGS_organization_name.empty() || !FLAGS_license_key.empty()) {
     memgraph::license::global_license_checker.SetCliLicense(FLAGS_license_key, FLAGS_organization_name, *settings);
   }
 
@@ -902,12 +946,7 @@ int main(int argc, char **argv) {
 
   auto system = memgraph::system::System{db_config.durability.storage_directory, FLAGS_data_recovery_on_startup};
 
-  int const extracted_bolt_port = [&]() {
-    if (auto *maybe_env_bolt_port = std::getenv(kMgBoltPort); maybe_env_bolt_port) {
-      return std::stoi(maybe_env_bolt_port);
-    }
-    return FLAGS_bolt_port;
-  }();  // iile
+  int const extracted_bolt_port = BoltPort();
 
 // singleton coordinator state
 #ifdef MG_ENTERPRISE
@@ -1031,6 +1070,11 @@ int main(int argc, char **argv) {
         if (!coordinator_state || !coordinator_state->IsCoordinator()) return {};
         return coordinator_state->ShowInstances().value_or(std::vector<memgraph::coordination::InstanceStatus>{});
       });
+  memgraph::metrics::Metrics().SetRaftStatusResolver(
+      [&coordinator_state]() -> std::optional<memgraph::coordination::RaftStatus> {
+        if (!coordinator_state || !coordinator_state->IsCoordinator()) return std::nullopt;
+        return coordinator_state->GetRaftStatus();
+      });
 #endif
 
   // singleton replication state
@@ -1048,11 +1092,9 @@ int main(int argc, char **argv) {
 
   // TTL will be stopped with StopAllBackgroundTasks in DatabaseHandler
   if (!is_coordinator_instance) {
-    dbms_handler->ForEach([&repl_state](memgraph::dbms::DatabaseAccess db_acc) {
-      db_acc->storage()->ttl_.SetUserCheck([&repl_state]() {
-        const auto locked_repl_state = repl_state->ReadLock();
-        return locked_repl_state->IsMainWriteable();
-      });
+    dbms_handler->SetTtlUserCheck([&repl_state]() {
+      const auto locked_repl_state = repl_state->ReadLock();
+      return locked_repl_state->IsMainWriteable() && memgraph::license::global_license_checker.IsEnterpriseValidFast();
     });
   }
 
@@ -1093,13 +1135,16 @@ int main(int argc, char **argv) {
                          []() {});
 #endif
     io_n_threads = 1U;
+    memgraph::metrics::Metrics().SetWorkerPoolResolver([&worker_pool_] {
+      return memgraph::metrics::WorkerPoolStats{.workers = worker_pool_->GetNumMixedWorkers(),
+                                                .busy = worker_pool_->GetNumBusyMixedWorkers(),
+                                                .queued = worker_pool_->GetNumQueuedTasks()};
+    });
   }
 
   // Used by interpreter context
   std::string service_name = "Bolt";
-  auto bolt_server_context = !FLAGS_bolt_key_file.empty() && !FLAGS_bolt_cert_file.empty()
-                                 ? ServerContext(FLAGS_bolt_key_file, FLAGS_bolt_cert_file)
-                                 : ServerContext{};
+  auto bolt_server_context = BoltUsesTls() ? ServerContext(FLAGS_bolt_key_file, FLAGS_bolt_cert_file) : ServerContext{};
   if (bolt_server_context.use_ssl()) {
     service_name = "BoltS";
     spdlog::info("Using secure Bolt connection (with SSL)");
@@ -1126,6 +1171,11 @@ int main(int argc, char **argv) {
       worker_pool_ ? &*worker_pool_ : nullptr);
 
   auto &interpreter_context_ = memgraph::query::InterpreterContextHolder::GetInstance();
+  memgraph::metrics::Metrics().SetTransactionAgeResolver([&interpreter_context_] {
+    return interpreter_context_.interpreters.WithLock([](auto const &interpreters) {
+      return memgraph::query::InterpreterContext::LongestTransactionSeconds(interpreters);
+    });
+  });
   if (!is_coordinator_instance) {
     MG_ASSERT(db_acc.has_value(), "Failed to access the main database");
 
@@ -1175,8 +1225,6 @@ int main(int argc, char **argv) {
   //  - restore_streams_: undo that stop if a suspend does not commit (preserving each stream's run/stop state);
   //  - on_resume_: after a COLD tenant's storage is rebuilt, re-arm its triggers AND streams from durable
   //    metadata (BuildDetached does not auto-arm either). Triggers must come first (streams use modules).
-  //  - on_published_: once the resumed tenant is published, let TTL run (it commits, so it must not run
-  //    on an unpublished tenant).
   if (dbms_handler.has_value()) {
     auto *dh = &*dbms_handler;
     auto *ic = &interpreter_context_;
@@ -1186,12 +1234,6 @@ int main(int argc, char **argv) {
     dh->SetOnResume([dh, ic](memgraph::dbms::DatabaseAccess db_acc) {
       memgraph::dbms::DbmsHandler::RestoreTriggersFor(db_acc, ic);
       dh->RestoreStreamsFor(db_acc, ic);
-    });
-    dh->SetOnPublished([&repl_state](memgraph::dbms::DatabaseAccess db_acc) {
-      db_acc->storage()->ttl_.SetUserCheck([&repl_state]() {
-        const auto locked_repl_state = repl_state->ReadLock();
-        return locked_repl_state->IsMainWriteable();
-      });
     });
   }
 #endif
