@@ -30,6 +30,7 @@
 
 #include "storage/v2/id_types.hpp"
 #include "storage/v2/indices/indices.hpp"
+#include "storage/v2/indices/ordered_property_paths.hpp"
 #include "storage/v2/indices/property_path.hpp"
 #include "storage/v2/property_value.hpp"
 #include "storage/v2/temporal.hpp"
@@ -2740,23 +2741,23 @@ void ForEachExtractedValueMissingAsNull(Reader &reader, std::span<PropertyPath c
 }  // namespace
 
 std::vector<PropertyValue> PropertyStore::ExtractPropertyValuesMissingAsNull(
-    std::span<PropertyPath const> ordered_properties) const {
+    OrderedPropertyPaths const &ordered_properties) const {
   return WithReader([&](Reader &reader) -> std::vector<PropertyValue> {
     auto values = std::vector<PropertyValue>{};
     values.reserve(ordered_properties.size());
-    ForEachExtractedValueMissingAsNull(reader, ordered_properties, [&](std::optional<PropertyValue> value) {
+    ForEachExtractedValueMissingAsNull(reader, ordered_properties.paths(), [&](std::optional<PropertyValue> value) {
       values.emplace_back(value ? *std::move(value) : PropertyValue{});
     });
     return values;
   });
 }
 
-void PropertyStore::ExtractPropertyValuesMissingAsNull(std::span<PropertyPath const> ordered_properties,
+void PropertyStore::ExtractPropertyValuesMissingAsNull(OrderedPropertyPaths const &ordered_properties,
                                                        std::span<PropertyValue> out) const {
   DMG_ASSERT(out.size() == ordered_properties.size(), "Output buffer size must match the number of properties");
   WithReader([&](Reader &reader) {
     auto it = out.begin();
-    ForEachExtractedValueMissingAsNull(reader, ordered_properties, [&](std::optional<PropertyValue> value) {
+    ForEachExtractedValueMissingAsNull(reader, ordered_properties.paths(), [&](std::optional<PropertyValue> value) {
       *it++ = value ? *std::move(value) : PropertyValue{};
     });
   });
@@ -2775,14 +2776,16 @@ bool PropertyStore::IsPropertyEqual(PropertyId property, const PropertyValue &va
   return WithReader(property_equal);
 }
 
-void PropertyStore::ArePropertiesEqual(std::span<PropertyPath const> ordered_properties,
-                                       std::span<PropertyValue const> values,
-                                       std::span<std::size_t const> position_lookup, std::vector<bool> &result) const {
+void PropertyStore::ArePropertiesEqual(OrderedPropertyPaths const &ordered_properties,
+                                       std::span<PropertyValue const> values, std::vector<bool> &result) const {
+  auto const paths = ordered_properties.paths();
+  auto const position_lookup = ordered_properties.position_lookup();
+
   // assign rather than construct: a reused buffer keeps its capacity
-  result.assign(ordered_properties.size(), false);
+  result.assign(paths.size(), false);
   // No paths means no answers, and `max_element` below would read the first of none.
-  if (ordered_properties.empty()) return;
-  auto max_history_depth = r::max_element(ordered_properties, {}, std::mem_fn(&PropertyPath::size))->size() - 1;
+  if (paths.empty()) return;
+  auto max_history_depth = r::max_element(paths, {}, std::mem_fn(&PropertyPath::size))->size() - 1;
   ReaderPropPositionHistory history{max_history_depth};
 
   auto properties_are_equal = [&](Reader &reader) {
@@ -2811,7 +2814,7 @@ void PropertyStore::ArePropertiesEqual(std::span<PropertyPath const> ordered_pro
     };
 
     auto safe_reader = SafeReader{reader, get_result, apply_result, std::nullopt};
-    for (auto [pos, property] : ranges::views::enumerate(ordered_properties)) {
+    for (auto [pos, property] : ranges::views::enumerate(paths)) {
       auto const &value = values[position_lookup[pos]];
       safe_reader(std::tuple{property, std::cref(value)}, std::tuple{std::cref(value), pos});
     }
@@ -3071,7 +3074,7 @@ struct NoDecode {
 
 template <typename TDecoder>
 std::vector<std::tuple<PropertyId, PropertyValue, PropertyValue>> PropertyStore::DoUpdateProperties(
-    std::map<PropertyId, PropertyValue> &properties, const TDecoder &decoder) {
+    std::map<PropertyId, PropertyValue> &properties, const TDecoder &decoder, bool skip_identical) {
   auto old_properties = Properties();
 
   std::vector<std::tuple<PropertyId, PropertyValue, PropertyValue>> id_old_new_change;
@@ -3086,7 +3089,20 @@ std::vector<std::tuple<PropertyId, PropertyValue, PropertyValue>> PropertyStore:
     auto [it, inserted] = properties.emplace(old_key, old_value);
     if (!inserted) {
       auto &new_value = it->second;
-      decoder.DecodeProperty(old_value);
+      if (skip_identical) {
+        // Compared as the caller sees them, rebuilt from the stored value: a skipped key keeps its stored
+        // representation, so it cannot change without a delta.
+        auto decoded = old_value;
+        decoder.DecodeProperty(decoded);
+        if (decoded == new_value) {
+          new_value = std::move(old_value);
+          id_old_new_change.emplace_back(it->first, decoded, decoded);
+          continue;
+        }
+        old_value = std::move(decoded);
+      } else {
+        decoder.DecodeProperty(old_value);
+      }
       id_old_new_change.emplace_back(it->first, std::move(old_value), new_value);
     }
   }
@@ -3097,20 +3113,20 @@ std::vector<std::tuple<PropertyId, PropertyValue, PropertyValue>> PropertyStore:
 }
 
 std::vector<std::tuple<PropertyId, PropertyValue, PropertyValue>> PropertyStore::UpdateProperties(
-    std::map<PropertyId, PropertyValue> &properties) {
-  return DoUpdateProperties(properties, NoDecode{});
+    std::map<PropertyId, PropertyValue> &properties, bool skip_identical) {
+  return DoUpdateProperties(properties, NoDecode{}, skip_identical);
 }
 
 template <typename T>
 std::vector<std::tuple<PropertyId, PropertyValue, PropertyValue>> PropertyStore::UpdateProperties(
-    std::map<PropertyId, PropertyValue> &properties, const IndexedPropertyDecoder<T> &decoder) {
-  return DoUpdateProperties(properties, decoder);
+    std::map<PropertyId, PropertyValue> &properties, const IndexedPropertyDecoder<T> &decoder, bool skip_identical) {
+  return DoUpdateProperties(properties, decoder, skip_identical);
 }
 
 template std::vector<std::tuple<PropertyId, PropertyValue, PropertyValue>> PropertyStore::UpdateProperties(
-    std::map<PropertyId, PropertyValue> &, const IndexedPropertyDecoder<Vertex> &);
+    std::map<PropertyId, PropertyValue> &, const IndexedPropertyDecoder<Vertex> &, bool);
 template std::vector<std::tuple<PropertyId, PropertyValue, PropertyValue>> PropertyStore::UpdateProperties(
-    std::map<PropertyId, PropertyValue> &, const IndexedPropertyDecoder<Edge> &);
+    std::map<PropertyId, PropertyValue> &, const IndexedPropertyDecoder<Edge> &, bool);
 
 template bool PropertyStore::DoInitProperties<std::map<PropertyId, PropertyValue>>(
     const std::map<PropertyId, PropertyValue> &);
